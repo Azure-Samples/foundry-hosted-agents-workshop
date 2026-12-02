@@ -18,7 +18,7 @@
 - `travel_indexer/` — a **new sibling folder** (delivered when you advanced) that holds the out-of-band setup, *outside* the agent's packaged folder:
   - `travel_indexer/data/destinations.json` — a small seed of curated destination records (city, country, summary, highlights). This is the corpus you index.
   - `travel_indexer/provision_index.py` — creates **your** Search index (with a semantic configuration) and uploads the destinations.
-  - `travel_indexer/provision_kb.py` — creates **your** knowledge source and knowledge base on top of that index and prints the knowledge base's MCP endpoint.
+  - `travel_indexer/provision_kb.py` — creates **your** knowledge source and knowledge base on top of that index and prints the knowledge base's MCP endpoint as a `KNOWLEDGE_BASE_MCP_ENDPOINT` line for `.env`.
 
   Both scripts are complete — you read and run them, you don't write them. They need no extra install: `azure-search-documents`, `azure-identity`, and `python-dotenv` are already in the environment you built from `travel_assistant/requirements.txt`.
 - `travel_toolbox/toolbox.yaml` — the toolbox definition from Step 4. **Unchanged**: you add the knowledge base to the **live** toolbox with `azd ai toolbox connection add`, not by editing this file.
@@ -197,13 +197,15 @@ Open `travel_indexer/provision_index.py` and read it — you're expected to unde
 - **`RECREATE = True`** deletes and rebuilds the index each run, which is convenient while you experiment. Search refuses to delete an index that a knowledge source still points at, so on a rebuild the script first removes **your** knowledge base and knowledge source (`delete_knowledge_layer`). **After every rerun of `provision_index.py`, run `provision_kb.py` again** — it recreates both under the same names, so your toolbox keeps working.
 - Documents are uploaded with `merge_or_upload_documents`, so re-running is idempotent.
 
-Open `.env` at the repo root and fill in the two Step 5 variables. Only the two scripts read them — the agent reaches Search through the toolbox:
+Open `.env` at the repo root and fill in the two Search variables of the Step 5 block. Leave `KNOWLEDGE_BASE_MCP_ENDPOINT` empty for now — `provision_kb.py` prints its value in the next section. Only the scripts and the `azd` commands in this step read these values — the agent reaches Search through the toolbox:
 
 ```dotenv
 # Step 5: Azure AI Search endpoint and index name for the Foundry IQ knowledge
-# base scripts in travel_indexer/.
+# base scripts in travel_indexer/, and the knowledge base MCP endpoint that
+# provision_kb.py prints.
 AZURE_AI_SEARCH_ENDPOINT=https://<search-name>.search.windows.net
 AZURE_AI_SEARCH_INDEX_NAME=<your-prefix>-destinations
+KNOWLEDGE_BASE_MCP_ENDPOINT=
 ```
 
 Two things to get right:
@@ -244,7 +246,7 @@ Open `travel_indexer/provision_kb.py`. It is short, and every line is a Foundry 
 - **`build_knowledge_source()`** creates a **search index knowledge source** named `<your-prefix>-destinations-ks`. It is a pointer to your index — no data is copied — that names the semantic configuration to rank with and the fields to return with each result (`id`, `sourceName`).
 - **`build_knowledge_base()`** creates the **knowledge base** `<your-prefix>-travel-kb` over that knowledge source, with **minimal** retrieval reasoning effort and **extractive** output. That's the model-free setup from the [Concept](#concept-5-min-read): the knowledge base searches and ranks your passages but doesn't plan queries or write answers with a model — TravelBuddy does both.
 - Both calls are `create_or_update_*`, so rerunning is safe.
-- At the end it prints the knowledge base's **MCP endpoint**, the URL your toolbox will call. The `api-version` is pinned to `2026-10-01`; keep it exactly as printed.
+- At the end it prints the knowledge base's **MCP endpoint** — the URL your toolbox will call — as a ready-to-paste `KNOWLEDGE_BASE_MCP_ENDPOINT=` line. The `api-version` is pinned to `2026-10-01`; keep it exactly as printed.
 
 Run it from the repo root:
 
@@ -259,10 +261,11 @@ uv run python travel_indexer/provision_kb.py
 Creating or updating knowledge source 'foundry-workshop-destinations-ks'...
 Creating or updating knowledge base 'foundry-workshop-travel-kb'...
 Done. TravelBuddy's knowledge base is ready.
-Knowledge base MCP endpoint: https://<search-name>.search.windows.net/knowledgebases/foundry-workshop-travel-kb/mcp?api-version=2026-10-01
+Add this line to .env (the next step reads it from there):
+KNOWLEDGE_BASE_MCP_ENDPOINT=https://<search-name>.search.windows.net/knowledgebases/foundry-workshop-travel-kb/mcp?api-version=2026-10-01
 ```
 
-**Copy the knowledge base MCP endpoint** — you use it in the next step. You can also see your index, knowledge source, and knowledge base in the Azure portal under your Search service.
+**Copy the last line into `.env`**, replacing the empty `KNOWLEDGE_BASE_MCP_ENDPOINT=` — the next step reads it from there. You can also see your index, knowledge source, and knowledge base in the Azure portal under your Search service.
 
 ### 4. Add the knowledge base to your toolbox
 
@@ -271,17 +274,16 @@ Your toolbox already exists from Step 4, and its versions are **immutable**: you
 1. **`azd ai connection create`** adds a **project connection** that stores *where* the knowledge base is (`--target`) and *how* to authenticate (`--auth-type agentic-identity` for the token audience `https://search.azure.com`). It holds no secret — the token is issued at call time for the calling agent's identity.
 2. **`azd ai toolbox connection add`** creates a new toolbox version from the latest one plus that connection. The toolbox then lists the knowledge base's MCP tool next to web search, Code Interpreter, and flights.
 
-Run them **from the repo root** (like `azd ai toolbox create` in Step 4, they need the current azd environment). Paste the endpoint `provision_kb.py` printed into `KB_MCP_URL`:
+Run them **from the repo root** (like `azd ai toolbox create` in Step 4, they need the current azd environment). They load `.env` first and take the knowledge base endpoint from `KNOWLEDGE_BASE_MCP_ENDPOINT`, so make sure you added the line `provision_kb.py` printed:
 
 <!-- terminal -->
 ```bash
 # bash / zsh — run from the repo root
 set -a; source .env; set +a
-KB_MCP_URL="<the knowledge base MCP endpoint printed by provision_kb.py>"
 
 azd ai connection create "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp" \
   --kind remote-tool \
-  --target "$KB_MCP_URL" \
+  --target "$KNOWLEDGE_BASE_MCP_ENDPOINT" \
   --auth-type agentic-identity \
   --audience https://search.azure.com \
   --metadata "ApiType=Azure"
@@ -297,11 +299,10 @@ Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
   $name, $value = $_ -split '=', 2
   Set-Item "Env:$($name.Trim())" $value.Trim().Trim('"').Trim("'")
 }
-$KB_MCP_URL = "<the knowledge base MCP endpoint printed by provision_kb.py>"
 
 azd ai connection create "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-kb-mcp" `
   --kind remote-tool `
-  --target $KB_MCP_URL `
+  --target $env:KNOWLEDGE_BASE_MCP_ENDPOINT `
   --auth-type agentic-identity `
   --audience https://search.azure.com `
   --metadata "ApiType=Azure"
@@ -386,7 +387,7 @@ Keep `default_options={"store": False}` and everything else from Step 4 as it is
 
 ### 6. Update `azure.yaml`
 
-The agent still reaches every toolbox tool through the **one** `TOOLBOX_ENDPOINT` it already has, and it never calls Search itself, so `azure.yaml` needs **no new `env` entry** — the `AZURE_AI_SEARCH_*` values stay in `.env` for the scripts. Two things change. First, declare the minimum versions of the two `azd` extensions this step relies on, next to the ones already under `requiredVersions` at the top of the file:
+The agent still reaches every toolbox tool through the **one** `TOOLBOX_ENDPOINT` it already has, and it never calls Search itself, so `azure.yaml` needs **no new `env` entry** — the `AZURE_AI_SEARCH_*` and `KNOWLEDGE_BASE_MCP_ENDPOINT` values stay in `.env` for the scripts and the connection command. Two things change. First, declare the minimum versions of the two `azd` extensions this step relies on, next to the ones already under `requiredVersions` at the top of the file:
 
 ```yaml
 requiredVersions:
@@ -581,7 +582,7 @@ You ran it before. Add `--force` to overwrite the existing connection with the v
 
 ### The knowledge base call returns `400`
 
-Usually the MCP endpoint's `api-version`. The connection's `--target` must be the URL `provision_kb.py` printed, with `api-version=2026-10-01`; other versions (such as `2026-04-01`) are rejected. Rerun `azd ai connection create` from step 4 with the URL exactly as printed, adding `--force` to overwrite the connection.
+Usually the MCP endpoint's `api-version`. The connection's `--target` must be the `KNOWLEDGE_BASE_MCP_ENDPOINT` value `provision_kb.py` printed, with `api-version=2026-10-01`; other versions (such as `2026-04-01`) are rejected. Fix the line in `.env` so it matches the printed one exactly, then rerun `azd ai connection create` from step 4, adding `--force` to overwrite the connection.
 
 ### Creating the knowledge source fails with a semantic ranker or region error
 

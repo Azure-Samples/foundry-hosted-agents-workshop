@@ -99,7 +99,8 @@ async def main() -> None:
         f"?api-version={MCP_API_VERSION}"
     )
     print("Done. TravelBuddy's knowledge base is ready.")
-    print(f"Knowledge base MCP endpoint: {mcp_url}")
+    print("Add this line to .env (the next step reads it from there):")
+    print(f"KNOWLEDGE_BASE_MCP_ENDPOINT={mcp_url}")
 
 
 if __name__ == "__main__":

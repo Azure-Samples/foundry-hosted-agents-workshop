@@ -18,7 +18,7 @@ This solution mirrors the repo layout after advancing to Step 5 — three siblin
 
 Run every command from the repo root after loading `.env` into your shell (see the Step 5 doc for the PowerShell equivalents).
 
-1. Copy `.env.example` to `.env` and fill in values (Foundry, your Step 4 `TOOLBOX_ENDPOINT`, and the two `AZURE_AI_SEARCH_*` values).
+1. Copy `.env.example` to `.env` and fill in values (Foundry, your Step 4 `TOOLBOX_ENDPOINT`, and the two `AZURE_AI_SEARCH_*` values). `KNOWLEDGE_BASE_MCP_ENDPOINT` comes from `provision_kb.py` in step 4 below.
 2. Sign in with Entra ID: `az login`.
 3. Install the dependencies: `uv pip install -r travel_assistant/requirements.txt` (or `pip install -r travel_assistant/requirements.txt`).
 4. Build your index, then your knowledge base:
@@ -28,13 +28,13 @@ Run every command from the repo root after loading `.env` into your shell (see t
    python travel_indexer/provision_kb.py
    ```
 
-   `provision_index.py` rebuilds the index (`RECREATE = True`), so it first deletes your knowledge base and knowledge source — Search won't delete an index a knowledge source still uses. Always run `provision_kb.py` again after it; the names don't change, so the toolbox connection keeps working.
+   `provision_index.py` rebuilds the index (`RECREATE = True`), so it first deletes your knowledge base and knowledge source — Search won't delete an index a knowledge source still uses. Always run `provision_kb.py` again after it; the names don't change, so the toolbox connection keeps working. `provision_kb.py` ends by printing a `KNOWLEDGE_BASE_MCP_ENDPOINT=...` line: add it to `.env`.
 
-5. Add the knowledge base to your toolbox. `provision_kb.py` prints the knowledge base MCP endpoint (`KB_MCP_URL` below):
+5. Add the knowledge base to your toolbox (reload `.env` first so `KNOWLEDGE_BASE_MCP_ENDPOINT` is set):
 
    ```bash
    azd ai connection create "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp" \
-     --kind remote-tool --target "$KB_MCP_URL" \
+     --kind remote-tool --target "$KNOWLEDGE_BASE_MCP_ENDPOINT" \
      --auth-type agentic-identity --audience https://search.azure.com \
      --metadata "ApiType=Azure"
    azd ai toolbox connection add "${WORKSHOP_RESOURCE_PREFIX}-travel-toolbox" \
