@@ -6,14 +6,14 @@
 
 ## What you'll learn
 
-- What a Foundry **Memory Store** is, and how it differs from chat history and from RAG
+- What a Foundry **Memory Store** is, and how it differs from chat history and from the Step 5 knowledge base (RAG)
 - How `FoundryMemoryProvider` extracts durable facts and injects relevant memories into agent context
 - How memory is **scoped per user** with the `{{$userId}}` hosting placeholder
 - How to add memory as one more `context_provider` without touching the workflow graph
 
 ## What's already in the repo
 
-- Everything from Steps 1–8 in `travel_assistant/` — the durable workflow, specialists, tools, toolbox, RAG, and skill.
+- Everything from Steps 1–8 in `travel_assistant/` — the durable workflow, specialists, tools, toolbox (with its Step 5 knowledge base tool), and skill.
 - `travel_assistant/coordinator.py` — the Step 8 specialist factories (`make_client`, `create_flights_agent`, `create_hotels_agent`, `create_activities_agent`). This step adds memory there so every specialist gains it from one place.
 - `travel_toolbox/toolbox.yaml` — unchanged.
 
@@ -23,9 +23,9 @@ This step adds `provision_memory_store.py`, a small delta on `coordinator.py`, t
 
 A conversation already has **in-conversation context** — the messages still in the current chat history. That is enough for follow-up questions, but it is not durable: when the conversation ends or history is trimmed, it is gone. **Memory** is the durable layer. TravelBuddy writes stable facts about *you* — home airport, cabin class, budget band, dietary needs, favourite destinations — into a Foundry **Memory Store**, and on a later conversation the memory provider retrieves the relevant ones and injects them into the model context before the agent answers.
 
-**Memory is not RAG.** RAG (Step 5) retrieves knowledge about the *world* — destination documents shared by everyone. Memory retrieves personal facts about the *current user*. In this workshop the destination index says what TravelBuddy knows about *places*; the memory store says what TravelBuddy knows about *you*.
+**Memory is not RAG.** RAG (Step 5) retrieves knowledge about the *world* — destination documents shared by everyone. Memory retrieves personal facts about the *current user*. In this workshop the destinations knowledge base says what TravelBuddy knows about *places*; the memory store says what TravelBuddy knows about *you*.
 
-**How it works.** `FoundryMemoryProvider` is a `context_provider`, exactly like `AzureAISearchContextProvider` (RAG) and `SkillsProvider` (skills). On each turn it does two things: it **retrieves** memories relevant to the request and adds them to context, and it **extracts** new durable facts from the exchange and writes them to the store. The extraction/consolidation is handled server-side by the memory store using the chat and embedding models you configure when you provision it — that is why an **embedding model deployment** is a prerequisite.
+**How it works.** `FoundryMemoryProvider` is a `context_provider`, exactly like `SkillsProvider` (skills). It runs automatically on every turn, unlike the Step 5 knowledge base, which is a toolbox **tool** the agent calls only when it needs destination facts. That difference fits the data: memory is small, personal, and relevant to almost every request; destination knowledge is large, shared, and needed only for some. On each turn the provider does two things: it **retrieves** memories relevant to the request and adds them to context, and it **extracts** new durable facts from the exchange and writes them to the store. The extraction/consolidation is handled server-side by the memory store using the chat and embedding models you configure when you provision it — that is why an **embedding model deployment** is a prerequisite.
 
 **Scope is the key design detail.** Memories are partitioned by a scope string. Store under one scope and read under another and recall silently fails. For a hosted agent the correct scope is the special placeholder `scope="{{$userId}}"`, which the hosting runtime replaces with the authenticated caller's user id — so every traveler automatically gets their own isolated memories. (In a purely local script you would instead pass a stable id you control.)
 
@@ -52,7 +52,7 @@ flowchart LR
 
 ### 1. Provision the memory store (out of band)
 
-A memory store is a Foundry primitive, not an Azure resource that `azd` provisions from `azure.yaml` — so you create it once with a helper script, the same way you provisioned the Search index in Step 5. Create `travel_assistant/provision_memory_store.py`. It reads your `.env`, creates the store named by `MEMORY_STORE_NAME` if it does not already exist, and is safe to re-run.
+A memory store is a Foundry primitive, not an Azure resource that `azd` provisions from `azure.yaml` — so you create it once with a helper script, the same way you created the Search index and knowledge base in Step 5. Create `travel_assistant/provision_memory_store.py`. It reads your `.env`, creates the store named by `MEMORY_STORE_NAME` if it does not already exist, and is safe to re-run.
 
 ```python
 # travel_assistant/provision_memory_store.py
@@ -134,24 +134,23 @@ def _build_memory_provider(client: FoundryChatClient) -> FoundryMemoryProvider:
 
 `update_delay` is the debounce before the store extracts and persists new facts. It **defaults to 300 seconds (5 minutes)**, which batches writes to reduce cost in production. For the workshop we set `update_delay=0` so a fact you state in one turn is recallable on the next; leave the default (or raise it) in a real deployment.
 
-Each factory builds the provider from its `client` and appends it — keeping every carried-over tool, toolbox, and RAG:
+Each factory builds the provider from its `client` and adds it — keeping every carried-over tool and the toolbox (with its knowledge base tool):
 
 ```python
 # travel_assistant/coordinator.py (delta)
 def create_hotels_agent(client, credential=None) -> Agent:
     credential = credential or DefaultAzureCredential()
     toolbox = FoundryToolbox(credential)
-    search = _build_search_provider(credential)
     memory = _build_memory_provider(client)                       # NEW
     return Agent(
         client=client, name="HotelsSpecialist", instructions=HOTELS_INSTRUCTIONS,
         tools=[convert_currency, toolbox],
-        context_providers=[search, memory],  # + memory
+        context_providers=[memory],  # NEW
         default_options={"store": False},
     )
 ```
 
-`create_flights_agent` gains `context_providers=[memory]` (its first provider); `create_activities_agent` becomes `[search, memory]`. Reading `MEMORY_STORE_NAME` with `os.environ["..."]` makes memory a required capability — a missing value fails fast with a clear `KeyError` instead of silently starting without recall.
+`create_flights_agent` and `create_activities_agent` gain the same `context_providers=[memory]` — for each of the three specialists it's the first context provider. Reading `MEMORY_STORE_NAME` with `os.environ["..."]` makes memory a required capability — a missing value fails fast with a clear `KeyError` instead of silently starting without recall.
 
 Reusing `client.project_client` (instead of constructing a second `AIProjectClient`) keeps a single authentication context, and putting memory in the factories means the runtime Coordinator (Step 7) and the hosted workflow (Step 8) both pick it up from one source of truth. `main.py` and `workflow.py` need **no** changes.
 
@@ -173,6 +172,7 @@ Add the two new variables to the `env` map of the `travel-buddy` service in the 
         - MCP Tools
         - Toolbox Tools
         - RAG
+        - Foundry IQ
         - Skills
         - Foundry Skills
         - Multi-Agent

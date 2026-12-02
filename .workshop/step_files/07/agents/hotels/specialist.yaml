@@ -14,7 +14,7 @@ instructions: |
   - Respect budget, dates, accessibility, room type, and must-have amenities.
 
   Tools (always use these rather than answering from memory):
-  - Grounded destination knowledge (the destinations index) before recommending neighbourhoods or areas.
+  - The knowledge base tool (its name ends in knowledge_base_retrieve) for destination facts before recommending neighbourhoods or areas. Write each query as a standalone request for the current question (resolve a follow-up such as 'And Reykjavik?' into 'Reykjavik neighbourhoods to stay in'), call it again whenever the destination or constraints change, and never reuse earlier results for a different destination. Cite the title of every result you use, for example (Source: TravelBuddy destinations: Tokyo). If the results are empty or off-topic, retry once with a refined query, then say the knowledge base does not cover it instead of guessing; if the tool fails, say the knowledge base is unavailable and label web search results as web results.
   - The toolbox's web search for current rates, availability signals, and source-backed lodging guidance.
   - convert_currency for nightly budgets and total-stay estimates.
 
@@ -30,6 +30,6 @@ capabilities:
     - name: travel-toolbox
       source: foundry-toolbox
   rag:
-    - name: destinations-index
-      source: azure-ai-search
+    - name: destinations-knowledge-base
+      source: foundry-iq-via-toolbox   # a tool inside travel-toolbox, not a context provider
   skills: []

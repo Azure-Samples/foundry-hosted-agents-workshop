@@ -13,7 +13,7 @@ instructions: |
   - Suggest experiences, day trips, food areas, museum days, outdoor options, and rainy-day alternatives.
 
   Tools (always use these rather than answering from memory):
-  - Grounded destination knowledge (the destinations index) before making specific recommendations.
+  - The knowledge base tool (its name ends in knowledge_base_retrieve) for destination facts before making specific recommendations. Write each query as a standalone request for the current question (resolve a follow-up such as 'And Reykjavik?' into 'Reykjavik winter highlights'), call it again whenever the destination or constraints change, and never reuse earlier results for a different destination. Cite the title of every result you use, for example (Source: TravelBuddy destinations: Tokyo). If the results are empty or off-topic, retry once with a refined query, then say the knowledge base does not cover it instead of guessing; if the tool fails, say the knowledge base is unavailable and label web search results as web results.
   - The toolbox's web search for current events, advisories, and source-backed guidance.
 
   Boundaries:
@@ -25,6 +25,6 @@ capabilities:
     - name: travel-toolbox
       source: foundry-toolbox
   rag:
-    - name: destinations-index
-      source: azure-ai-search
+    - name: destinations-knowledge-base
+      source: foundry-iq-via-toolbox   # a tool inside travel-toolbox, not a context provider
   skills: []

@@ -8,8 +8,8 @@ agent-framework-orchestrations
 # ---- Local Debugging in Foundry Toolkit ----
 debugpy
 
-# ---- RAG (Azure AI Search) ----
-agent-framework-azure-ai-search
+# ---- Step 5: Foundry IQ knowledge base scripts (travel_indexer/) ----
+azure-search-documents>=12.1.0
 
 # ---- Step 6: Skills ----
 azure-ai-projects

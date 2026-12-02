@@ -12,9 +12,13 @@ local notes, a day-by-day itinerary, and practical tips.
 ## Workflow
 
 1. Identify the destination city, trip length, interests, and tone/audience.
-2. Prefer retrieved destination knowledge from the destinations index. Summarize the
-   most relevant retrieved facts and pass them as `source_summary` so the right city
-   context is rendered into the guide.
+2. Retrieve destination facts for the city first: call the knowledge base tool whose
+   name ends in `knowledge_base_retrieve` (the Foundry IQ knowledge base over the
+   destinations index). If you don't have that tool, use only knowledge base facts
+   for this same city that are already in the conversation with their `(Source: ...)`
+   citation. Summarize the most relevant facts and pass them as `source_summary` so
+   the right city context is rendered into the guide. If you have no knowledge base
+   facts for the city, omit `source_summary`.
 3. If the user did not specify a trip length, use `3` days (maximum `7`).
 4. Run the travel-guide script:
    - skill name: `travel-guide`

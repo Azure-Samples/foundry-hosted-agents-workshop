@@ -24,7 +24,7 @@ Then clean up the cloud resources you created.
 | Step 2 | Function tools for weather, local time, and currency conversion. |
 | Step 3 | MCP live flight search with OctoTrip Flights. |
 | Step 4 | Foundry Toolbox capabilities: CSV analysis with Code Interpreter, plus web search. |
-| Step 5 | Retrieval-augmented generation over a destinations index. |
+| Step 5 | Retrieval-augmented generation: a Foundry IQ knowledge base over your destinations index, reached through the toolbox, with cited answers. |
 | Step 6 | A local travel-guide skill (colorful PDF trip guides) plus a required Foundry skill for shared, Responsible-AI response guardrails. |
 | Step 7 | A multi-agent runtime group chat between a Coordinator manager and specialist agents. |
 | Step 8 | A durable workflow with checkpoints and an approval gate. |
@@ -139,9 +139,13 @@ resources come from two places, and a complete teardown covers both:
 1. **azd-provisioned hosting** — the hosted-agent container app and anything
    `azd` created. Remove these with `azd down`.
 2. **Out-of-band Foundry resources** — the **Toolbox** (Step 4), the **Azure AI
-   Search index** (Step 5), and the **Memory Store** (Step 9) were created by
-   helper scripts, not by `azd provision`, so `azd down` does **not** remove
-   them. Use `.workshop/scripts/cleanup.py` for those.
+   Search knowledge base, knowledge source, and index** (Step 5), the
+   **knowledge base connection** (Step 5), and the **Memory Store** (Step 9) were
+   created by helper scripts or `azd ai` commands, not by `azd provision`, so
+   `azd down` does **not** remove them. Use `.workshop/scripts/cleanup.py` for
+   all of them. It reads `AZURE_AI_PROJECT_ENDPOINT` and the Search settings from
+   your `.env`, so it still works after `azd down`. Deleting the connection
+   needs the `Foundry Project Manager` role you used to add it in Step 5.
 
 Checklist:
 
@@ -160,7 +164,7 @@ Checklist:
   python .workshop/scripts/cleanup.py
   ```
 
-- [ ] Delete the listed out-of-band resources (toolbox, Search index, memory store):
+- [ ] Delete the listed out-of-band resources (toolbox, knowledge base connection, Search knowledge base, knowledge source and index, memory store):
 
   <!-- terminal -->
   ```bash
@@ -194,9 +198,16 @@ Checklist:
 
 > ⚠️ `cleanup.py` only touches resources whose names match your
 > `WORKSHOP_RESOURCE_PREFIX`. That is why Steps 5 and 9 asked you to keep the
-> Search index and `MEMORY_STORE_NAME` prefixed. Anything you renamed manually
+> Search index, knowledge source, knowledge base, and `MEMORY_STORE_NAME`
+> prefixed. It deletes the knowledge base first, then the knowledge source, then
+> the index — Search refuses any other order. Anything you renamed manually
 > will not be cleaned up by the script — list those in the Azure portal and
 > delete them by hand.
+>
+> The `Search Index Data Reader` role you granted your agent's instance identity
+> in Step 5 stays on the shared Search service after the agent is gone. Remove
+> it under the Search service's **Access control (IAM)** → **Role assignments**;
+> once the agent is deleted, it may be listed as *Identity not found*.
 
 Before running `--apply`, double-check:
 

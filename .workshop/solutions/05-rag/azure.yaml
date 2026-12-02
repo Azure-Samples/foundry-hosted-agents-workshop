@@ -9,7 +9,9 @@ requiredVersions:
   azd: ">=1.37.0"
   extensions:
     azure.ai.agents: ">=1.0.0-beta.20"
+    azure.ai.connections: ">=1.0.1"
     azure.ai.projects: ">=1.0.0-beta.14"
+    azure.ai.toolboxes: ">=1.1.0"
 name: travel-buddy-workshop
 services:
   # The Foundry project TravelBuddy runs in. You connect it to the project you
@@ -38,7 +40,7 @@ services:
     # hyphens only) so it stays unique in a shared project and
     # .workshop/scripts/cleanup.py can find it.
     name: <your-prefix>-travel-buddy
-    description: TravelBuddy with function tools, a Foundry Toolbox, and RAG grounding over a destinations index in Azure AI Search.
+    description: TravelBuddy with function tools, a Foundry Toolbox, and a Foundry IQ knowledge base over a destinations index in Azure AI Search, reached through the toolbox.
     metadata:
       tags:
         - Agent Framework
@@ -50,6 +52,7 @@ services:
         - MCP Tools
         - Toolbox Tools
         - RAG
+        - Foundry IQ
     protocols:
       - protocol: responses
         version: 2.0.0
@@ -62,8 +65,6 @@ services:
       AZURE_AI_MODEL_DEPLOYMENT_NAME: ${AZURE_AI_MODEL_DEPLOYMENT_NAME}
       WORKSHOP_RESOURCE_PREFIX: ${WORKSHOP_RESOURCE_PREFIX}
       TOOLBOX_ENDPOINT: ${TOOLBOX_ENDPOINT}
-      AZURE_AI_SEARCH_ENDPOINT: ${AZURE_AI_SEARCH_ENDPOINT}
-      AZURE_AI_SEARCH_INDEX_NAME: ${AZURE_AI_SEARCH_INDEX_NAME}
     container:
       resources:
         cpu: "0.25"

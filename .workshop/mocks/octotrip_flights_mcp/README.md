@@ -131,9 +131,10 @@ entirely on what the server is:
 - every response is invented from the request, so the worst a stranger can do is
   make up their own fake flights.
 
-**Do not carry this over to a RAG endpoint.** In Step 5 you put your destinations
-index behind an Azure AI Search MCP surface, and that server *does* hold a
-data-plane role (`Search Index Data Reader`) against a real index. An MCP server
+**Do not carry this over to a RAG endpoint.** In Step 5 your destinations index
+sits behind a Foundry IQ knowledge base whose MCP endpoint returns real documents,
+and whoever calls it needs a data-plane role (`Search Index Data Reader`) against
+that index. An MCP server
 that authenticates nobody while holding a role that reads your data is a
 [confused deputy](https://en.wikipedia.org/wiki/Confused_deputy_problem): making
 it anonymous publishes read access to everything in the index — every document,
@@ -142,9 +143,9 @@ revoke one caller. Prompt-injected or scraped content in that index leaks the
 same way.
 
 So a retrieval endpoint must authenticate its callers with Entra ID and
-authorize them, exactly as [Step 5](../../docs/steps/05-rag.md) requires — and
-that applies just as much to a dev tunnel in front of a local RAG server as to a
-deployed one. `devtunnel host` **without** `--allow-anonymous` requires a tunnel
+authorize them, exactly as [Step 5](../../docs/steps/05-rag.md) does with the
+agent's own identity — and that applies just as much to a dev tunnel in front of
+a local retrieval server as to a deployed one. `devtunnel host` **without** `--allow-anonymous` requires a tunnel
 token and is the right default for anything that touches real data.
 
 The rule of thumb: anonymous is only ever acceptable when the endpoint has no
