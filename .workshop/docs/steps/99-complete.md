@@ -178,6 +178,10 @@ Checklist:
   python .workshop/scripts/cleanup.py --apply --yes
   ```
 
+- A nonzero exit means at least one resource lookup or deletion failed. Read the
+  failure messages, resolve any permission or network issue, and rerun cleanup
+  before assuming every resource was removed.
+
 - [ ] Deactivate and remove your local Python virtual environment:
 
   <!-- terminal -->

@@ -55,6 +55,7 @@ class Section:
     title: str
     candidates: list[Candidate] = field(default_factory=list)
     messages: list[str] = field(default_factory=list)
+    lookup_failures: int = 0
 
 
 @dataclass
@@ -416,7 +417,7 @@ def collect_agents(prefix: str) -> Section:
 
 
 def lookup(rest: RestClient, path: str, display_name: str, section: Section) -> dict[str, Any] | None:
-    """GET one named object. Record a 'not found' skip or a lookup error, and return None in both cases."""
+    """GET one named object. Record not-found skips and count lookup errors as failures."""
     try:
         return rest.get(path) or {}
     except RestError as exc:
@@ -424,6 +425,7 @@ def lookup(rest: RestClient, path: str, display_name: str, section: Section) -> 
             section.candidates.append(Candidate(name=display_name, skip_reason="not found"))
         else:
             section.messages.append(f"couldn't check {display_name} — {trim_error(exc)}")
+            section.lookup_failures += 1
         return None
 
 
@@ -699,9 +701,10 @@ def print_section(section: Section, apply: bool) -> Counts:
     for message in section.messages:
         print(f"! {message}")
 
-    counts = Counts()
+    counts = Counts(failed=section.lookup_failures)
     if not section.candidates:
-        print("No resources found.")
+        if not section.lookup_failures:
+            print("No resources found.")
         return counts
 
     pending = 0
@@ -791,8 +794,11 @@ def main(argv: list[str] | None = None) -> int:
         totals.add(print_section(section, args.apply))
 
     if not args.apply:
-        print(f"\nCleanup: 0 deleted, 0 failed, {totals.skipped} skipped. Dry-run: {delete_count} would be deleted.")
-        return 0
+        print(
+            f"\nCleanup: 0 deleted, {totals.failed} failed, {totals.skipped} skipped. "
+            f"Dry-run: {delete_count} would be deleted."
+        )
+        return 1 if totals.failed else 0
 
     print(f"\nCleanup: {totals.deleted} deleted, {totals.failed} failed, {totals.skipped} skipped.")
     return 1 if totals.failed else 0
