@@ -33,6 +33,19 @@ def required_env(name: str) -> str:
     return value
 
 
+def required_index_name(prefix: str) -> str:
+    # On a shared Search service your prefix is what keeps your index apart from
+    # everyone else's, so refuse any other name before touching Search.
+    index_name = required_env("AZURE_AI_SEARCH_INDEX_NAME")
+    expected = f"{prefix}-destinations"
+    if index_name != expected:
+        raise RuntimeError(
+            f"AZURE_AI_SEARCH_INDEX_NAME is '{index_name}', but it must be '{expected}' "
+            "(your WORKSHOP_RESOURCE_PREFIX followed by '-destinations')."
+        )
+    return index_name
+
+
 def build_knowledge_source(name: str, index_name: str) -> SearchIndexKnowledgeSource:
     # A knowledge source is a pointer to your existing index: no data is copied.
     return SearchIndexKnowledgeSource(
@@ -63,8 +76,8 @@ def build_knowledge_base(name: str, knowledge_source_name: str) -> KnowledgeBase
 
 async def main() -> None:
     endpoint = required_env("AZURE_AI_SEARCH_ENDPOINT").rstrip("/")
-    index_name = required_env("AZURE_AI_SEARCH_INDEX_NAME")
     prefix = required_env("WORKSHOP_RESOURCE_PREFIX")
+    index_name = required_index_name(prefix)
     knowledge_source_name = f"{prefix}-destinations-ks"
     knowledge_base_name = f"{prefix}-travel-kb"
 

@@ -34,6 +34,19 @@ def required_env(name: str) -> str:
     return value
 
 
+def required_index_name(prefix: str) -> str:
+    # On a shared Search service your prefix is what keeps your index apart from
+    # everyone else's, so refuse any other name before touching Search.
+    index_name = required_env("AZURE_AI_SEARCH_INDEX_NAME")
+    expected = f"{prefix}-destinations"
+    if index_name != expected:
+        raise RuntimeError(
+            f"AZURE_AI_SEARCH_INDEX_NAME is '{index_name}', but it must be '{expected}' "
+            "(your WORKSHOP_RESOURCE_PREFIX followed by '-destinations')."
+        )
+    return index_name
+
+
 async def delete_knowledge_layer(index_client: SearchIndexClient, prefix: str) -> None:
     # Search refuses to delete an index while a knowledge source points at it,
     # so remove your knowledge base, then its knowledge source. provision_kb.py
@@ -122,8 +135,8 @@ def load_destinations() -> list[dict[str, str]]:
 
 async def main() -> None:
     endpoint = required_env("AZURE_AI_SEARCH_ENDPOINT")
-    index_name = required_env("AZURE_AI_SEARCH_INDEX_NAME")
     prefix = required_env("WORKSHOP_RESOURCE_PREFIX")
+    index_name = required_index_name(prefix)
     documents = load_destinations()
 
     async with (

@@ -209,7 +209,7 @@ AZURE_AI_SEARCH_INDEX_NAME=<your-prefix>-destinations
 Two things to get right:
 
 - The endpoint **must** start with `https://` (a plain `http://` or scheme-less value fails with `Bearer token authentication is not permitted for non-TLS protected (non-https) URLs`).
-- `.env` does **not** expand `${WORKSHOP_RESOURCE_PREFIX}`, so write the literal index name with your actual prefix, e.g. `foundry-workshop-destinations`. On a shared Search service, the prefix is what keeps your index apart from everyone else's.
+- `.env` does **not** expand `${WORKSHOP_RESOURCE_PREFIX}`, so write the literal index name with your actual prefix, e.g. `foundry-workshop-destinations`. On a shared Search service, the prefix is what keeps your index apart from everyone else's, so both scripts stop before touching Search unless the name is exactly `<your-prefix>-destinations`.
 
 Then run the script from the repo root — with `uv` (uses your `.venv` without activating it):
 
@@ -558,6 +558,10 @@ Your user is missing a role or the service only accepts keys. Check the two role
 ### `RuntimeError: Set AZURE_AI_SEARCH_ENDPOINT in .env ...`
 
 A script can't find a required value. Both scripts read `AZURE_AI_SEARCH_ENDPOINT`, `AZURE_AI_SEARCH_INDEX_NAME`, and `WORKSHOP_RESOURCE_PREFIX` from the repo-root `.env`. Fill them in (literal values, no `${...}`) and rerun.
+
+### `RuntimeError: AZURE_AI_SEARCH_INDEX_NAME is '…', but it must be '…-destinations'`
+
+The index name in `.env` doesn't match your `WORKSHOP_RESOURCE_PREFIX`. The scripts refuse to run so a typo can't delete or overwrite someone else's index on the shared Search service. Set `AZURE_AI_SEARCH_INDEX_NAME` to exactly the name the message prints, then rerun.
 
 ### `Bearer token authentication is not permitted for non-TLS protected (non-https) URLs`
 
