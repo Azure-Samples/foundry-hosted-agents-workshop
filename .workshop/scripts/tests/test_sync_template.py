@@ -222,7 +222,7 @@ def test_skip_workflows_excludes_workflow_files(tmp_path: Path, monkeypatch, cap
     upstream = tmp_path / "sw_upstream"
     _init_repo(upstream)
     _write(upstream, ".workshop/a.txt", "v2")
-    _write(upstream, ".github/dependabot.yml", "version: 2\n")
+    _write(upstream, ".github/CODEOWNERS", "* @example\n")
     _write(upstream, ".github/workflows/ci.yml", "name: ci-v2\n")
     _commit_all(upstream, "upstream")
 
@@ -240,19 +240,75 @@ def test_skip_workflows_excludes_workflow_files(tmp_path: Path, monkeypatch, cap
 
     # Non-workflow trees synced...
     assert (instance / ".workshop" / "a.txt").read_text(encoding="utf-8") == "v2"
-    assert (instance / ".github" / "dependabot.yml").read_text(encoding="utf-8") == "version: 2\n"
+    assert (instance / ".github" / "CODEOWNERS").read_text(encoding="utf-8") == "* @example\n"
     # ...but the workflow file is left exactly as it was.
     assert (instance / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8") == "name: ci-v1\n"
 
     committed = _git(
         instance, "show", "--name-only", "--pretty=format:", "HEAD"
     ).stdout
-    assert ".github/dependabot.yml" in committed
+    assert ".github/CODEOWNERS" in committed
     assert ".github/workflows/ci.yml" not in committed
 
     # The user is told the skipped workflow differs and how to adopt it.
     out = capsys.readouterr().out
     assert "workflow" in out.lower()
+
+
+@_requires_git
+@pytest.mark.parametrize("skip_workflows", [False, True])
+def test_sync_excludes_dependabot_config(
+    upstream_repo: Path, instance_repo: Path, skip_workflows: bool, capsys
+):
+    _write(upstream_repo, ".github/dependabot.yml", "version: 2\n")
+    _commit_all(upstream_repo, "add dependabot config")
+
+    sync_template.sync(
+        upstream_url=str(upstream_repo), ref="main", skip_workflows=skip_workflows, dry_run=True
+    )
+    assert ".github/dependabot.yml" not in capsys.readouterr().out
+
+    sync_template.sync(
+        upstream_url=str(upstream_repo), ref="main", skip_workflows=skip_workflows, commit=True
+    )
+    assert not (instance_repo / ".github" / "dependabot.yml").exists()
+    committed = _git(instance_repo, "show", "--name-only", "--pretty=format:", "HEAD").stdout
+    assert ".github/dependabot.yml" not in committed
+
+
+@_requires_git
+def test_sync_preserves_staged_instance_dependabot_config(
+    upstream_repo: Path, instance_repo: Path
+):
+    _write(upstream_repo, ".github/dependabot.yml", "version: 2\n")
+    _commit_all(upstream_repo, "add dependabot config")
+    _write(instance_repo, ".github/dependabot.yml", "participant configuration\n")
+    _git(instance_repo, "add", ".github/dependabot.yml")
+
+    sync_template.sync(upstream_url=str(upstream_repo), ref="main", commit=True)
+
+    assert (instance_repo / ".github" / "dependabot.yml").read_text(
+        encoding="utf-8"
+    ) == "participant configuration\n"
+    assert ".github/dependabot.yml" in _git(
+        instance_repo, "diff", "--cached", "--name-only"
+    ).stdout
+    committed = _git(instance_repo, "show", "--name-only", "--pretty=format:", "HEAD").stdout
+    assert ".github/dependabot.yml" not in committed
+
+
+@_requires_git
+def test_sync_cannot_target_dependabot_config_directly(upstream_repo: Path, instance_repo: Path):
+    _write(upstream_repo, ".github/dependabot.yml", "version: 2\n")
+    _commit_all(upstream_repo, "add dependabot config")
+
+    assert sync_template.sync(
+        upstream_url=str(upstream_repo),
+        paths=[".github/dependabot.yml"],
+        commit=True,
+    ) == 0
+    assert not (instance_repo / ".github" / "dependabot.yml").exists()
+    assert not _git(instance_repo, "diff", "--cached", "--name-only").stdout.strip()
 
 
 @_requires_git

@@ -4,7 +4,8 @@ A workshop *instance* (a repo created from the template) sometimes needs the
 latest workshop machinery — the authoring material under ``.workshop/`` and the
 GitHub configuration under ``.github/`` — without touching the participant's own
 progress. This CLI mirrors exactly those two trees from a chosen upstream ref
-into the working tree and index, leaving everything else alone:
+into the working tree and index, except the instance's Dependabot configuration,
+leaving everything else alone:
 
 - ``travel_assistant/`` (the delivery the participant builds),
 - ``.workshop_instance/`` (the per-instance step state + backups),
@@ -94,6 +95,10 @@ GUARD_WORKFLOW = ".github/workflows/advance-on-push.yml"
 # the built-in Actions token from pushing changes here, so skipping it keeps the
 # sync-template.yml workflow tokenless (see the module docstring).
 WORKFLOWS_DIR = ".github/workflows"
+
+# Dependabot version updates are configured for the template, not its instances.
+# Leave an instance's own configuration untouched when syncing.
+DEPENDABOT_CONFIG = ".github/dependabot.yml"
 
 # Characters that would turn a sync path into a git pathspec pattern rather than
 # a literal path. We reject them so --paths can never widen the sync set beyond a
@@ -390,13 +395,18 @@ def sync(
 
     validated = _validate_paths(paths)
 
-    # --skip-workflows must never adopt anything under .github/workflows/, in
+    # Never sync the template's Dependabot config, even if explicitly requested.
+    # --skip-workflows must also never adopt anything under .github/workflows/, in
     # either direction: drop any requested path that *is inside* the workflows
     # tree (e.g. `--paths .github/workflows/ci.yml`), and exclude the workflows
     # subtree from any requested path that *contains* it (e.g. `.github`). The
     # drop closes the gap where targeting a workflow file directly would slip past
     # the subtree exclude and, with guard verification skipped, adopt a workflow.
-    excludes = (WORKFLOWS_DIR,) if skip_workflows else ()
+    excludes = (DEPENDABOT_CONFIG, WORKFLOWS_DIR) if skip_workflows else (DEPENDABOT_CONFIG,)
+    dependabot_paths = [p for p in validated if _covers(p, (DEPENDABOT_CONFIG,))]
+    if dependabot_paths:
+        validated = [p for p in validated if p not in set(dependabot_paths)]
+        print(f"Skipping {DEPENDABOT_CONFIG}; instance configuration is not synced.")
     if skip_workflows:
         dropped = [p for p in validated if _covers(p, (WORKFLOWS_DIR,))]
         if dropped:
@@ -405,15 +415,12 @@ def sync(
                 f"Skipping {', '.join(dropped)} because --skip-workflows leaves "
                 f"{WORKFLOWS_DIR}/ untouched."
             )
-        if not validated:
-            print("Nothing to sync after excluding workflow paths.")
-            return 0
+    if not validated:
+        print("Nothing to sync after excluding instance-specific paths.")
+        return 0
     workflows_in_scope = skip_workflows and _covers(WORKFLOWS_DIR, validated)
-    # Pathspecs for staging inspection and the commit. When skipping workflows we
-    # must exclude .github/workflows/ here too, not just in the mirror: otherwise a
-    # pre-staged or dirty workflow edit already in the index (a local run in a
-    # dirty checkout) would be swept into the [skip-advance] commit via a broad
-    # pathspec like `.github`, defeating --skip-workflows.
+    # Apply exclusions to staging inspection and commits as well as the mirror,
+    # so pre-staged instance changes cannot enter a broad `.github` sync commit.
     exclude_specs = [f":(exclude){e}" for e in excludes if _covers(e, validated)]
     commit_pathspecs = [*validated, *exclude_specs]
 
@@ -431,8 +438,7 @@ def sync(
     if dry_run:
         changed = _changed_files(validated, staged=False)
         skipped_workflows = [f for f in changed if _covers(f, (WORKFLOWS_DIR,))]
-        if skip_workflows:
-            changed = [f for f in changed if f not in set(skipped_workflows)]
+        changed = [f for f in changed if not _covers(f, excludes)]
         if not changed:
             print("DRY RUN: already up to date; no changes to sync.")
         else:

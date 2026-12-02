@@ -27,6 +27,8 @@ Advancing a step **overlays** `.workshop/step_files/NN/` onto the participant's 
 
 The step docs under `.workshop/docs/steps/` are the source of truth for code content: `.workshop/docs/steps/*.md` > `.workshop/solutions/` > `.workshop/step_files/`. For example, step 2 introduces a single new file, `tools.py`; the participant edits their existing `main.py` in place to register the tools, so `.workshop/step_files/02/` ships only `tools.py` (plus `STEP_README.md`), while `.workshop/solutions/02-tools/` contains the full working agent including `tools.py`.
 
+The template's `.github/dependabot.yml` schedules version updates for the template only. Instance initialization removes the copied configuration, and template sync leaves any instance-specific configuration untouched. GitHub may start a version-update run before initialization completes; existing initialized instances must remove the inherited file themselves. Dependabot security updates are controlled separately by repository settings.
+
 Other conventions:
 
 - `.env` is defined once in step 0; do not add `.env.example` to any later `.workshop/step_files/NN`.

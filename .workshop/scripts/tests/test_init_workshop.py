@@ -115,6 +115,34 @@ def test_initialize_creates_marker_file(workshop_repo):
     assert (workshop_repo / ".workshop_instance" / ".workshop-initialized").exists()
 
 
+def test_initialize_removes_inherited_dependabot_config(workshop_repo):
+    config = workshop_repo / ".github" / "dependabot.yml"
+    config.write_text("version: 2\n", encoding="utf-8")
+
+    init_workshop.initialize(owner="octo", repo="demo")
+
+    assert not config.exists()
+    assert (workshop_repo / ".workshop_instance" / ".workshop-initialized").exists()
+
+
+def test_initialize_does_not_remove_dependabot_config_after_initialization(workshop_repo):
+    init_workshop.initialize(owner="octo", repo="demo")
+    config = workshop_repo / ".github" / "dependabot.yml"
+    config.write_text("version: 2\n", encoding="utf-8")
+
+    init_workshop.initialize(owner="octo", repo="demo")
+
+    assert config.read_text(encoding="utf-8") == "version: 2\n"
+
+
+def test_failed_dependabot_removal_does_not_create_marker(workshop_repo, capsys):
+    (workshop_repo / ".github" / "dependabot.yml").mkdir()
+
+    assert init_workshop.main(["--owner", "octo", "--repo", "demo"]) == 1
+    assert "Failed to remove .github/dependabot.yml" in capsys.readouterr().err
+    assert not (workshop_repo / ".workshop_instance" / ".workshop-initialized").exists()
+
+
 def test_initialize_is_idempotent_when_marker_present(workshop_repo, capsys):
     # First run sets things up.
     init_workshop.initialize(owner="octo", repo="demo")
@@ -137,6 +165,8 @@ def test_initialize_is_idempotent_when_marker_present(workshop_repo, capsys):
 
 def test_dry_run_does_not_modify_files_or_create_marker(workshop_repo, capsys):
     original_readme = (workshop_repo / "README.md").read_text(encoding="utf-8")
+    config = workshop_repo / ".github" / "dependabot.yml"
+    config.write_text("version: 2\n", encoding="utf-8")
     original_nested = (workshop_repo / ".workshop" / "docs" / "steps" / "00-synthetic.md").read_text(
         encoding="utf-8"
     )
@@ -146,6 +176,7 @@ def test_dry_run_does_not_modify_files_or_create_marker(workshop_repo, capsys):
 
     assert result == 0
     assert "DRY RUN" in captured.out
+    assert config.read_text(encoding="utf-8") == "version: 2\n"
     assert (workshop_repo / "README.md").read_text(encoding="utf-8") == original_readme
     assert (
         workshop_repo / ".workshop" / "docs" / "steps" / "00-synthetic.md"
