@@ -13,6 +13,7 @@ Responsibilities:
   docs from upstream without reverting instance-specific values (baking the real
   owner/repo into the sources here would make every sync show a spurious diff).
 - Create ``.workshop_instance/.workshop-initialized`` so future runs are no-ops.
+- Remove the template's Dependabot version-update configuration from the instance.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 STATE_FILE = ".workshop_instance/.workshop-state.json"
 README_FILE = "README.md"
 MARKER_FILE = ".workshop_instance/.workshop-initialized"
+DEPENDABOT_CONFIG = ".github/dependabot.yml"
 _PLACEHOLDER_OWNER = "{{OWNER}}"
 _PLACEHOLDER_REPO = "{{REPO}}"
 
@@ -133,14 +135,20 @@ def initialize(*, owner: str, repo: str, dry_run: bool = False) -> int:
     if dry_run:
         print(f"DRY RUN: would initialize workshop for {owner}/{repo} at step {current_step}")
         print(f"Would render {README_FILE} for step {current_step}.")
+        print(f"Would remove {DEPENDABOT_CONFIG} if present.")
         print(f"Would create marker {MARKER_FILE}.")
         return 0
 
     _render_readme(current_step, owner=owner, repo=repo)
+    try:
+        _path(DEPENDABOT_CONFIG).unlink(missing_ok=True)
+    except OSError as exc:
+        raise InitError(f"Failed to remove {DEPENDABOT_CONFIG}: {exc}") from exc
     _create_marker()
     print(
         f"Initialized workshop for {owner}/{repo} at step {current_step} "
-        f"(rendered {README_FILE}; created {MARKER_FILE})."
+        f"(rendered {README_FILE}; removed {DEPENDABOT_CONFIG} if present; "
+        f"created {MARKER_FILE})."
     )
     return 0
 

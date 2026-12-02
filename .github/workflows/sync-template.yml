@@ -2,8 +2,9 @@ name: Sync workshop machinery
 
 # Pull the latest workshop machinery (.workshop/ and .github/) from the upstream
 # template into this instance WITHOUT advancing the current step. Participant work
-# (travel_assistant/), per-instance state (.workshop_instance/), and .env are never
-# touched, and README.md is never re-rendered — the current step's instructions
+# (travel_assistant/), per-instance state (.workshop_instance/), .env and the
+# instance's Dependabot configuration are never touched, and README.md is never
+# re-rendered — the current step's instructions
 # stay exactly as they are. To re-lay the current step's clean starter files and
 # re-render its README, use the separate "Reset current step" workflow. The sync
 # commit carries a "[skip-advance]" sentinel that
@@ -144,7 +145,7 @@ jobs:
           elif [[ "$CHANGED" == "true" ]]; then
             echo "## ✅ Workshop machinery synced" >> "$GITHUB_STEP_SUMMARY"
             echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "Pulled the latest \`.workshop/\` and \`.github/\` (excluding \`.github/workflows/\`) from \`${UPSTREAM_REF}\` of \`${UPSTREAM_URL}\`." >> "$GITHUB_STEP_SUMMARY"
+            echo "Pulled the latest \`.workshop/\` and \`.github/\` (excluding \`.github/workflows/\` and \`.github/dependabot.yml\`) from \`${UPSTREAM_REF}\` of \`${UPSTREAM_URL}\`." >> "$GITHUB_STEP_SUMMARY"
             echo "Your current step was preserved. Run \`git pull\` locally to refresh." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "## ✅ Already up to date" >> "$GITHUB_STEP_SUMMARY"
