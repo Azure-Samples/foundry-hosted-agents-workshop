@@ -6,7 +6,7 @@
 
 - What **RAG** is, and why grounding beats relying on the model's training data for facts you own
 - What **Foundry IQ** adds on top of a search index: a **knowledge source** that points at your index and a **knowledge base** that exposes retrieval as an MCP tool
-- Why TravelBuddy now retrieves through a **tool it chooses to call** instead of a **context provider** that runs before every turn — and what that changes in a multi-turn conversation
+- Why TravelBuddy retrieves through a **tool it chooses to call** rather than a **context provider** that runs before every turn — and what that changes in a multi-turn conversation
 - How to make the agent write a **standalone query** for each question, retrieve **fresh** evidence when the topic changes, and **cite** what it used
 - How to add a tool to an existing toolbox as a **new toolbox version**, keep the Step 4 version as your rollback, and check whether the new tool **requires approval**
 - Which identity does what: **you** build the index and knowledge base, the deployed agent's **instance identity** reads them through an **agentic-identity** connection — no keys anywhere
@@ -85,19 +85,19 @@ Large language models are confident but stale: they only know what was in their 
 
 > **What's a "turn"?** One user message plus the agent's reply to it — one call to the agent's `/responses` endpoint. A **session** is the sequence of turns that make up one conversation. A turn can contain *several* model round-trips when the model calls tools, so the agent can retrieve, read the results, and retrieve again — all in one turn.
 
-### Why not a context provider any more?
+### Why not a context provider?
 
-Before this rewrite, Step 5 grounded TravelBuddy with the Agent Framework's `AzureAISearchContextProvider`. A **context provider** runs *automatically, before* the model sees each turn, searches, and injects what it finds. That guarantees a search every turn — but **what it searches with** matters. In semantic mode, the provider joins every user and assistant message the host hands it into **one** query string, and the hosted runtime hands it the whole conversation so far:
+The Agent Framework also ships a ready-made way to ground an agent in Azure AI Search: the `AzureAISearchContextProvider`. A **context provider** runs *automatically, before* the model sees each turn, searches, and injects what it finds. That guarantees a search every turn — but **what it searches with** matters. In semantic mode, the provider joins every user and assistant message the host hands it into **one** query string, and the hosted runtime hands it the whole conversation so far:
 
 ```python
-# AzureAISearchContextProvider.before_run (agent-framework) — the previous approach
+# AzureAISearchContextProvider.before_run (agent-framework)
 filtered_messages = [m for m in context.input_messages
                      if m.text.strip() and m.role in ["user", "assistant"]]
 if self.mode == "semantic":
     query = "\n".join(msg.text for msg in filtered_messages)   # the whole history
 ```
 
-Ask about Tokyo, then follow up with `And about Paris?`, and the second query carries the first question, the agent's **entire** Tokyo answer, and only then the three new words:
+Ground TravelBuddy with that provider (plus a small debug provider that logs each query), ask about Tokyo, then follow up with `And about Paris?`, and the second query carries the first question, the agent's **entire** Tokyo answer, and only then the three new words:
 
 ```text
 [RAG] query='What can I do in Tokyo from the index?'
@@ -109,16 +109,16 @@ Ask about Tokyo, then follow up with `And about Paris?`, and the second query ca
 [RAG] hits=['[Source: tokyo] ...', '[Source: marrakech] ...', '[Source: vancouver] ...']
 ```
 
-![The previous approach, before Foundry IQ: Foundry Toolkit Hosted Agent Playground showing a two-turn TravelBuddy session — a Tokyo question answered from the index, then a Paris follow-up — beside the Session Details Logs pane, where a debug provider prints the RAG query and hits for each turn: the first query is just the question, while the second contains that question, the agent's entire Tokyo answer, and the new Paris one](.workshop/docs/assets/05-rag-query-accumulation.png)
+![TravelBuddy grounded with AzureAISearchContextProvider instead of Foundry IQ: Foundry Toolkit Hosted Agent Playground showing a two-turn TravelBuddy session — a Tokyo question answered from the index, then a Paris follow-up — beside the Session Details Logs pane, where a debug provider prints the RAG query and hits for each turn: the first query is just the question, while the second contains that question, the agent's entire Tokyo answer, and the new Paris one](.workshop/docs/assets/05-rag-query-accumulation.png)
 
 That trace shows the two risks of automatic retrieval in a long conversation:
 
 - **Retrieval contamination** — earlier turns shape the new query, so results drift toward what you already discussed (Tokyo is rank 1 for a Paris question).
 - **Generation contamination** — earlier retrieved facts stay in the conversation and can colour the next answer, even when the new retrieval is correct.
 
-Neither is an inherent flaw of context providers — a provider *can* be written to search with only the latest question — but you would have to build, test, and maintain that yourself. This step moves retrieval into a **tool** instead:
+Neither is an inherent flaw of context providers — a provider *can* be written to search with only the latest question — but you would have to build, test, and maintain that yourself. This step puts retrieval in a **tool** instead:
 
-| | Context provider (previous Step 5) | Foundry IQ through the toolbox (this step) |
+| | Context provider (`AzureAISearchContextProvider`) | Foundry IQ through the toolbox (this step) |
 |---|---|---|
 | When retrieval runs | Automatically, before every turn | When the agent decides it needs facts |
 | Query | Built by the provider (here: the whole conversation) | Written by the agent for the current question |
@@ -130,8 +130,8 @@ Neither is an inherent flaw of context providers — a provider *can* be written
 
 Two honest trade-offs come with the tool:
 
-- **Retrieval is now optional.** A tool is called when the *model* decides to. TravelBuddy's instructions tell it exactly when to retrieve, which is enough for a travel assistant — but if your application must **guarantee** retrieval on every request, use a deterministic step (or a context provider) instead.
-- **Tool results stay in the session.** The hosted runtime keeps each tool call **and its result** in the conversation history, so old results are still visible to the model on later turns. Moving to a tool makes retrieval explicit; it does not erase history. That's why the instructions you add tell TravelBuddy to retrieve again whenever the destination changes and never to reuse earlier results for a different destination — and why each test below starts a new session.
+- **Retrieval is optional.** A tool is called when the *model* decides to. TravelBuddy's instructions tell it exactly when to retrieve, which is enough for a travel assistant — but if your application must **guarantee** retrieval on every request, use a deterministic step (or a context provider) instead.
+- **Tool results stay in the session.** The hosted runtime keeps each tool call **and its result** in the conversation history, so old results are still visible to the model on later turns. Using a tool makes retrieval explicit; it does not erase history. That's why the instructions you add tell TravelBuddy to retrieve again whenever the destination changes and never to reuse earlier results for a different destination — and why each test below starts a new session.
 
 ### Where everything lives, and who calls what
 
@@ -376,7 +376,7 @@ Automatic calls fit a **read-only** lookup into non-sensitive data, made with a 
 
 Each rule targets one multi-turn failure from the [Concept](#concept-5-min-read):
 
-- **Standalone queries** — the agent rewrites `And Reykjavik?` into a complete search, keeping "winter" if it still applies and dropping "Tokyo". That is the query rewriting the context provider never did.
+- **Standalone queries** — the agent rewrites `And Reykjavik?` into a complete search, keeping "winter" if it still applies and dropping "Tokyo". That is the query rewriting the context provider above does not do.
 - **Fresh retrieval** — a new destination means a new tool call; earlier results in the session are not evidence for it.
 - **Citations** — every fact names the title it came from, so you (and the traveler) can check it.
 - **Honest failure** — empty results get one refined retry, then a plain "not covered"; a failing tool is reported as such, and web results are labelled as web results.
