@@ -402,7 +402,7 @@ azd ai toolbox create "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-toolbox" `
   --from-file travel_toolbox/toolbox.yaml
 ```
 
-The recreated toolbox starts again at version 1. Put the endpoint it prints in `TOOLBOX_ENDPOINT` — in `.env` **and** with `azd env set TOOLBOX_ENDPOINT ...` — then restart `azd ai agent run`, or `azd deploy` for the deployed agent (it can't reach its tools until you redeploy). If you're past Step 5, connections aren't in `toolbox.yaml`, so add the knowledge base back with only the **second** command of Step 5's *Add the knowledge base to your toolbox* (`azd ai toolbox connection add`) — the project connection itself survives the toolbox delete. That creates version 2, and its endpoint goes in the azd env only, as Step 5 explains.
+The recreated toolbox starts again at version 1. Put the endpoint it prints in `TOOLBOX_ENDPOINT` — in `.env` **and** with `azd env set TOOLBOX_ENDPOINT ...` — then restart `azd ai agent run`, or `azd deploy` for the deployed agent (it can't reach its tools until you redeploy). If you're past Step 5, connections aren't in `toolbox.yaml`, so add the knowledge base back with only the **second** command of Step 5's *Add the knowledge base to your toolbox* (`azd ai toolbox connection add`) — the project connection itself survives the toolbox delete. That creates version 2: put its endpoint in `.env` as `TOOLBOX_ENDPOINT_V2` and copy it into the azd env, as Step 5 explains.
 
 ### OctoTrip refuses calls and every toolbox tool fails
 

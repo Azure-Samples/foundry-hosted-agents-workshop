@@ -430,38 +430,51 @@ def lookup(rest: RestClient, path: str, display_name: str, section: Section) -> 
 
 
 def collect_toolbox(prefix: str) -> Section:
-    """Find the Step 4 toolbox and the Step 5 knowledge base connection, in safe delete order.
+    """Find the Step 4/5 toolboxes and knowledge base connections in safe delete order.
 
-    The toolbox goes first because its newer versions reference the connection.
+    Toolboxes go first because their versions reference the connections.
     """
-    section = Section("Foundry Toolbox (toolbox, knowledge base connection)")
+    section = Section("Foundry Toolbox (toolboxes, knowledge base connections)")
     _, credential, _, rest = project_context(section)
     if rest is None:
         return section
 
-    toolbox_name = f"{prefix}-travel-toolbox"
-    toolbox_label = f"toolbox {toolbox_name}"
-    toolbox_path = f"/toolboxes/{quote(toolbox_name, safe='')}?api-version={PROJECT_V1_API_VERSION}"
-    if lookup(rest, toolbox_path, toolbox_label, section) is not None:
-        section.candidates.append(
-            Candidate(name=toolbox_label, should_delete=True, delete=lambda r=rest, p=toolbox_path: r.delete(p))
-        )
+    toolbox_names = (f"{prefix}-travel-toolbox", f"{prefix}-local-toolbox")
+    for toolbox_name in toolbox_names:
+        toolbox_label = f"toolbox {toolbox_name}"
+        toolbox_path = f"/toolboxes/{quote(toolbox_name, safe='')}?api-version={PROJECT_V1_API_VERSION}"
+        if lookup(rest, toolbox_path, toolbox_label, section) is not None:
+            section.candidates.append(
+                Candidate(
+                    name=toolbox_label,
+                    should_delete=True,
+                    delete=lambda r=rest, p=toolbox_path: r.delete(p),
+                )
+            )
 
-    connection_name = f"{prefix}-travel-kb-mcp"
-    connection_label = f"connection {connection_name}"
-    connection_path = f"/connections/{quote(connection_name, safe='')}?api-version={PROJECT_V1_API_VERSION}"
-    connection = lookup(rest, connection_path, connection_label, section)
-    if connection is None:
-        return section
-    resource_id = str(connection.get("id", ""))
-    if not (resource_id.startswith("/subscriptions/") and resource_id.endswith(f"/connections/{connection_name}")):
-        section.candidates.append(Candidate(name=connection_label, skip_reason="unexpected connection resource ID"))
-        return section
-    arm = RestClient(ARM_ENDPOINT, credential, ARM_SCOPES)
-    arm_path = f"{resource_id}?api-version={CONNECTION_ARM_API_VERSION}"
-    section.candidates.append(
-        Candidate(name=connection_label, should_delete=True, delete=lambda r=arm, p=arm_path: r.delete(p))
-    )
+    connection_names = (f"{prefix}-travel-kb-mcp", f"{prefix}-travel-kb-mcp-local")
+    for connection_name in connection_names:
+        connection_label = f"connection {connection_name}"
+        connection_path = (
+            f"/connections/{quote(connection_name, safe='')}?api-version={PROJECT_V1_API_VERSION}"
+        )
+        connection = lookup(rest, connection_path, connection_label, section)
+        if connection is None:
+            continue
+        resource_id = str(connection.get("id", ""))
+        if not (
+            resource_id.startswith("/subscriptions/")
+            and resource_id.endswith(f"/connections/{connection_name}")
+        ):
+            section.candidates.append(
+                Candidate(name=connection_label, skip_reason="unexpected connection resource ID")
+            )
+            continue
+        arm = RestClient(ARM_ENDPOINT, credential, ARM_SCOPES)
+        arm_path = f"{resource_id}?api-version={CONNECTION_ARM_API_VERSION}"
+        section.candidates.append(
+            Candidate(name=connection_label, should_delete=True, delete=lambda r=arm, p=arm_path: r.delete(p))
+        )
     return section
 
 

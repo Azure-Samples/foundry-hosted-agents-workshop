@@ -24,7 +24,7 @@ Four sibling folders plus a shared `.env` (same shape as after advancing to Step
 
 ## Run it
 
-1. Copy `.env.example` to `.env` and fill in values (Foundry, your Step 4 `TOOLBOX_ENDPOINT`, the two `AZURE_AI_SEARCH_*` values and the `KNOWLEDGE_BASE_MCP_ENDPOINT` used by Step 5, and `SKILL_NAMES`). The deployed agent uses the toolbox version with the knowledge base, set with `azd env set TOOLBOX_ENDPOINT` in Step 5.
+1. Copy `.env.example` to `.env` and fill in values (Foundry, your Step 4 `TOOLBOX_ENDPOINT`, the two `AZURE_AI_SEARCH_*` values, the `KNOWLEDGE_BASE_MCP_ENDPOINT` and `TOOLBOX_ENDPOINT_V2` used by Step 5, and `SKILL_NAMES`). The deployed agent uses the toolbox version with the knowledge base, which Step 5 copies from `TOOLBOX_ENDPOINT_V2` into the azd env with `azd env set TOOLBOX_ENDPOINT`.
 2. Sign in with Entra ID: `az login`. Uploading and downloading Foundry skills needs **Foundry User** (formerly Azure AI User) on the Foundry project, and the account must allow **public network access** (the Skills API does not support private networking).
 3. Install dependencies: `pip install -r travel_assistant/requirements.txt`.
 4. Provision the destinations index and knowledge base once (from Step 5): `python travel_indexer/provision_index.py`, then `python travel_indexer/provision_kb.py`.

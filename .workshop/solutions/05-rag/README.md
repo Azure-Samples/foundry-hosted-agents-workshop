@@ -18,7 +18,7 @@ This solution mirrors the repo layout after advancing to Step 5 — three siblin
 
 Run every command from the repo root after loading `.env` into your shell (see the Step 5 doc for the PowerShell equivalents).
 
-1. Copy `.env.example` to `.env` and fill in values (Foundry, your Step 4 `TOOLBOX_ENDPOINT`, and the two `AZURE_AI_SEARCH_*` values). `KNOWLEDGE_BASE_MCP_ENDPOINT` comes from `provision_kb.py` in step 4 below.
+1. Copy `.env.example` to `.env` and fill in values (Foundry, your Step 4 `TOOLBOX_ENDPOINT`, and the two `AZURE_AI_SEARCH_*` values). `KNOWLEDGE_BASE_MCP_ENDPOINT` comes from `provision_kb.py` and `TOOLBOX_ENDPOINT_V2` from `azd ai toolbox connection add`, both in step 4 below.
 2. Sign in with Entra ID: `az login`.
 3. Install the dependencies: `uv pip install -r travel_assistant/requirements.txt` (or `pip install -r travel_assistant/requirements.txt`).
 4. Build your index, then your knowledge base:
@@ -41,7 +41,7 @@ Run every command from the repo root after loading `.env` into your shell (see t
      "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp"
    ```
 
-   This creates a new toolbox version and prints its versioned `Endpoint:`. Set it **only in the azd env** for the deployed agent: `azd env set TOOLBOX_ENDPOINT "<new-version endpoint>"`. Keep the Step 4 version in `.env`: local runs sign in as you, the toolbox rejects your user token for the agent-identity connection, and that failure makes the whole toolbox tool list fail, not just the knowledge base tool.
+   This creates a new toolbox version and prints its versioned `Endpoint:`. Put it in `.env` as `TOOLBOX_ENDPOINT_V2`, then copy it into the azd env for the deployed agent: `azd env set TOOLBOX_ENDPOINT "$TOOLBOX_ENDPOINT_V2"` (after loading `.env`). Keep the Step 4 version in `TOOLBOX_ENDPOINT` in `.env`: local runs sign in as you, the toolbox rejects your user token for the agent-identity connection, and that failure makes the whole toolbox tool list fail, not just the knowledge base tool. To test retrieval locally, point `.env`'s `TOOLBOX_ENDPOINT` at a separate local toolbox whose connection uses `--auth-type user-entra-token`, as the step doc's *Run it locally* section explains.
 
    The new tool has no `require_approval` setting (`connection add` doesn't write one), and `FoundryToolbox` treats a missing setting as "no approval", so TravelBuddy calls the knowledge base without pausing — like the Step 4 tools, which say `require_approval: "never"` explicitly.
 6. Deploy: `azd deploy`.

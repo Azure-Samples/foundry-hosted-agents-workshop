@@ -56,6 +56,7 @@ CONNECTION_ID = (
     "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.CognitiveServices"
     "/accounts/account/projects/project/connections/ws-travel-kb-mcp"
 )
+LOCAL_CONNECTION_ID = CONNECTION_ID + "-local"
 
 
 def collect_toolbox_and_delete(monkeypatch, responses):
@@ -87,14 +88,20 @@ def collect_toolbox_and_delete(monkeypatch, responses):
     return section, deleted_urls
 
 
-def test_collect_toolbox_deletes_toolbox_then_connection_through_arm(monkeypatch):
+def test_collect_toolbox_deletes_toolboxes_then_connections_through_arm(monkeypatch):
     _, deleted_urls = collect_toolbox_and_delete(
-        monkeypatch, {"/connections/ws-travel-kb-mcp": {"id": CONNECTION_ID}}
+        monkeypatch,
+        {
+            "/connections/ws-travel-kb-mcp": {"id": CONNECTION_ID},
+            "/connections/ws-travel-kb-mcp-local": {"id": LOCAL_CONNECTION_ID},
+        },
     )
 
     assert deleted_urls == [
         "https://project/toolboxes/ws-travel-toolbox",
+        "https://project/toolboxes/ws-local-toolbox",
         f"https://management.azure.com{CONNECTION_ID}",
+        f"https://management.azure.com{LOCAL_CONNECTION_ID}",
     ]
 
 
@@ -102,11 +109,16 @@ def test_collect_toolbox_skips_objects_that_do_not_exist(monkeypatch):
     not_found = cleanup.RestError(404, "not found")
     section, deleted_urls = collect_toolbox_and_delete(
         monkeypatch,
-        {"/toolboxes/ws-travel-toolbox": not_found, "/connections/ws-travel-kb-mcp": not_found},
+        {
+            "/toolboxes/ws-travel-toolbox": not_found,
+            "/toolboxes/ws-local-toolbox": not_found,
+            "/connections/ws-travel-kb-mcp": not_found,
+            "/connections/ws-travel-kb-mcp-local": not_found,
+        },
     )
 
     assert deleted_urls == []
-    assert [candidate.skip_reason for candidate in section.candidates] == ["not found", "not found"]
+    assert [candidate.skip_reason for candidate in section.candidates] == ["not found"] * 4
     assert section.lookup_failures == 0
 
 
@@ -116,15 +128,18 @@ def test_collect_toolbox_refuses_a_connection_id_for_another_name(monkeypatch):
         monkeypatch, {"/connections/ws-travel-kb-mcp": {"id": other_id}}
     )
 
-    assert deleted_urls == ["https://project/toolboxes/ws-travel-toolbox"]
-    assert section.candidates[1].skip_reason == "unexpected connection resource ID"
+    assert deleted_urls == [
+        "https://project/toolboxes/ws-travel-toolbox",
+        "https://project/toolboxes/ws-local-toolbox",
+    ]
+    assert section.candidates[2].skip_reason == "unexpected connection resource ID"
 
 
 @pytest.mark.parametrize(
     ("kind", "failed_path", "error", "expected_deleted"),
     [
-        ("toolbox", "/toolboxes/ws-travel-toolbox", cleanup.RestError(403, "Forbidden"), 1),
-        ("toolbox", "/connections/ws-travel-kb-mcp", cleanup.RestError(None, "network unreachable"), 1),
+        ("toolbox", "/toolboxes/ws-travel-toolbox", cleanup.RestError(403, "Forbidden"), 3),
+        ("toolbox", "/connections/ws-travel-kb-mcp", cleanup.RestError(None, "network unreachable"), 3),
         ("search", "/knowledgebases/ws-travel-kb", cleanup.RestError(403, "Forbidden"), 2),
         (
             "search",
@@ -147,6 +162,8 @@ def test_main_reports_lookup_errors_as_failures(
                 raise error
             if resource_path == "/connections/ws-travel-kb-mcp":
                 return {"id": CONNECTION_ID}
+            if resource_path == "/connections/ws-travel-kb-mcp-local":
+                return {"id": LOCAL_CONNECTION_ID}
             return {}
 
         def delete(self, path):

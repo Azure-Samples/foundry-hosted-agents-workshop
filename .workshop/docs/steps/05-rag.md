@@ -25,7 +25,7 @@
 
 **Why the scripts live in `travel_indexer/`, not in `travel_assistant/`.** `azd` uploads **only** `travel_assistant/` (the `project:` of the `travel-buddy` service in `azure.yaml`) as the deployed agent's source package. The index and knowledge base are built once, offline — the scripts and their source JSON are *tooling*, not part of the running agent — so they live in a sibling folder that is never uploaded. This is the same reason `travel_toolbox/` sits outside `travel_assistant/`. At runtime the agent reaches the knowledge base through the toolbox; it never needs these files on disk, and it has no Search client or Search settings of its own.
 
-In this step you make **delta-only** edits: build your index and knowledge base once with the two scripts (two new `.env` values, used only by those scripts), add the knowledge base to your toolbox as a **new toolbox version**, append retrieval rules to the instructions in `main.py`, refresh the description and tags in `azure.yaml`, and point the azd env's `TOOLBOX_ENDPOINT` at the new version. No new Python package, no new azd-managed resource, no `azd provision`.
+In this step you make **delta-only** edits: build your index and knowledge base once with the two scripts, add the knowledge base to your toolbox as a **new toolbox version**, append retrieval rules to the instructions in `main.py`, refresh the description and tags in `azure.yaml`, and point the azd env's `TOOLBOX_ENDPOINT` at the new version. The new `.env` values are read only by the scripts and `azd` commands, never by the agent. No new Python package, no new azd-managed resource, no `azd provision`.
 
 ## Prerequisites
 
@@ -197,15 +197,16 @@ Open `travel_indexer/provision_index.py` and read it — you're expected to unde
 - **`RECREATE = True`** deletes and rebuilds the index each run, which is convenient while you experiment. Search refuses to delete an index that a knowledge source still points at, so on a rebuild the script first removes **your** knowledge base and knowledge source (`delete_knowledge_layer`). **After every rerun of `provision_index.py`, run `provision_kb.py` again** — it recreates both under the same names, so your toolbox keeps working.
 - Documents are uploaded with `merge_or_upload_documents`, so re-running is idempotent.
 
-Open `.env` at the repo root and fill in the two Search variables of the Step 5 block. Leave `KNOWLEDGE_BASE_MCP_ENDPOINT` empty for now — `provision_kb.py` prints its value in the next section. Only the scripts and the `azd` commands in this step read these values — the agent reaches Search through the toolbox:
+Open `.env` at the repo root and fill in the two Search variables of the Step 5 block. Leave `KNOWLEDGE_BASE_MCP_ENDPOINT` and `TOOLBOX_ENDPOINT_V2` empty for now — `provision_kb.py` prints the first in the next section, and `azd ai toolbox connection add` prints the second in [step 4](#4-add-the-knowledge-base-to-your-toolbox). Only the scripts and the `azd` commands in this step read these values — the agent reaches Search through the toolbox:
 
 ```dotenv
 # Step 5: Azure AI Search endpoint and index name for the Foundry IQ knowledge
-# base scripts in travel_indexer/, and the knowledge base MCP endpoint that
-# provision_kb.py prints.
+# base scripts in travel_indexer/, the knowledge base MCP endpoint that
+# provision_kb.py prints, and the toolbox version that adds the knowledge base.
 AZURE_AI_SEARCH_ENDPOINT=https://<search-name>.search.windows.net
 AZURE_AI_SEARCH_INDEX_NAME=<your-prefix>-destinations
 KNOWLEDGE_BASE_MCP_ENDPOINT=
+TOOLBOX_ENDPOINT_V2=
 ```
 
 Two things to get right:
@@ -320,9 +321,9 @@ Endpoint: https://<account>.services.ai.azure.com/api/projects/<project>/toolbox
 The default version is unchanged; run `azd ai toolbox publish "<your-prefix>-travel-toolbox" "2"` to promote.
 ```
 
-**Copy that `Endpoint:`** — the deployed agent switches to it in [Run and deploy](#run-and-deploy-travelbuddy). **Don't** put it in `.env`: local runs keep the Step 4 version (see why under Run and deploy). Lost it? `azd ai toolbox versions list "<your-prefix>-travel-toolbox"` lists the versions, and `azd ai toolbox show "<your-prefix>-travel-toolbox" --version 2 --output json` shows one with its endpoint.
+**Copy that `Endpoint:` into `.env` as `TOOLBOX_ENDPOINT_V2`** — the deployed agent switches to it in [Run and deploy](#run-and-deploy-travelbuddy). Leave `TOOLBOX_ENDPOINT` alone: it stays on the Step 4 version, which local runs use (see [Run it locally](#run-it-locally-optional)). Lost it? `azd ai toolbox versions list "<your-prefix>-travel-toolbox"` lists the versions, and `azd ai toolbox show "<your-prefix>-travel-toolbox" --version 2 --output json` shows one with its endpoint.
 
-> **Not version 2?** Every `connection add` creates a new version, so your number is higher if the toolbox already had more than the Step 4 version (for example, you ran this step twice). Use the number your command printed wherever this page says `2`.
+> **Not version 2?** Every `connection add` creates a new version, so your number is higher if the toolbox already had more than the Step 4 version (for example, you ran this step twice). Use the number your command printed wherever this page says `2` — `TOOLBOX_ENDPOINT_V2` is only a key name and holds whichever version you got.
 
 At runtime the new tool appears as `<your-prefix>-travel-kb-mcp___knowledge_base_retrieve` — the connection name, then the knowledge base's one tool. It takes `queries`, a list of one to four search strings, so the agent can look up two destinations in one call.
 
@@ -418,16 +419,32 @@ Leave the rest of the file (`name`, `env`, `container`, …) exactly as it was i
 
 **No `azd provision`** — the Search service is participant-provided, and the index, knowledge base, connection, and toolbox version were all created out-of-band above. The only new deployment setting is the **new toolbox version** in the azd env. Run every command from the **repo root**.
 
-1. **Point the deployed agent at the new toolbox version.** azd keeps its own environment store (`.azure/<env-name>/.env`), separate from the repo `.env`, and `azure.yaml` resolves `TOOLBOX_ENDPOINT` from it. Set the version 2 endpoint you copied in step 4 **there only**:
+1. **Point the deployed agent at the new toolbox version.** azd keeps its own environment store (`.azure/<env-name>/.env`), separate from the repo `.env`, and `azure.yaml` resolves `TOOLBOX_ENDPOINT` from it. Copy the `TOOLBOX_ENDPOINT_V2` you saved in step 4 into the **azd env** as `TOOLBOX_ENDPOINT`:
 
    <!-- terminal -->
    ```bash
-   azd env set TOOLBOX_ENDPOINT "https://<account>.services.ai.azure.com/api/projects/<project>/toolboxes/<your-prefix>-travel-toolbox/versions/2/mcp?api-version=v1"
+   # bash / zsh — run from the repo root
+   set -a; source .env; set +a
+   : "${TOOLBOX_ENDPOINT_V2:?Copy the endpoint printed by azd ai toolbox connection add into .env first}"
+   azd env set TOOLBOX_ENDPOINT "$TOOLBOX_ENDPOINT_V2"
    ```
 
-   > **Why not in `.env` too?** `main.py` calls `load_dotenv(override=True)`, so on your machine the repo `.env` wins over the azd env — even under `azd ai agent run`. Keep the **Step 4 version** there. A local run signs in as **you**, and an agentic-identity connection [intentionally rejects a user token](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/tool-authentication#configure-a-connection-for-each-authentication-type). Worse, that one rejection fails the toolbox's **whole** tool list — web search, Code Interpreter, and flights included — not just the knowledge base tool. So the knowledge base is tested on the **deployed** agent, which runs as its own identity.
+   <!-- terminal -->
+   ```powershell
+   # PowerShell — run from the repo root
+   Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
+     $name, $value = $_ -split '=', 2
+     Set-Item "Env:$($name.Trim())" $value.Trim().Trim('"').Trim("'")
+   }
+   if ([string]::IsNullOrWhiteSpace($env:TOOLBOX_ENDPOINT_V2)) {
+     throw "Copy the endpoint printed by azd ai toolbox connection add into .env first."
+   }
+   azd env set TOOLBOX_ENDPOINT $env:TOOLBOX_ENDPOINT_V2
+   ```
 
-2. **(Optional) Check locally that nothing else broke.** Run `azd ai agent run`, then from a second terminal `azd ai agent invoke --local "Convert 180 EUR to USD."`. TravelBuddy still has its function tools and the Step 4 toolbox. Don't judge retrieval here: version 1 has no knowledge base tool, so destination answers can't be grounded locally. Stop the local server when you're done.
+   > **Why a separate key, and not `TOOLBOX_ENDPOINT` in `.env`?** `main.py` calls `load_dotenv(override=True)`, so on your machine the repo `.env` wins over the azd env — even under `azd ai agent run`. `.env` keeps the **Step 4 version** so local runs keep working: a local run signs in as **you**, and an agentic-identity connection [intentionally rejects a user token](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/tool-authentication#configure-a-connection-for-each-authentication-type). That one rejection fails the toolbox's **whole** tool list — web search, Code Interpreter, and flights included — not just the knowledge base tool. The deployed agent runs as its own identity, so the knowledge base is tested there. To try retrieval on your machine too, see [Run it locally](#run-it-locally-optional).
+
+2. **(Optional) Check locally that nothing else broke.** Run `azd ai agent run`, then from a second terminal `azd ai agent invoke --local "Convert 180 EUR to USD."`. TravelBuddy still has its function tools and the Step 4 toolbox. Don't judge retrieval here: version 1 has no knowledge base tool, so destination answers can't be grounded locally unless you set up [Run it locally](#run-it-locally-optional). Stop the local server when you're done.
 
 3. **Deploy to Foundry**:
 
@@ -516,6 +533,78 @@ Leave the rest of the file (`name`, `env`, `container`, …) exactly as it was i
 
 > **Rolling back** is one command plus a redeploy: `azd env set TOOLBOX_ENDPOINT "<your Step 4 version 1 endpoint>"`, then `azd deploy`. Version 1 was never modified.
 
+### Run it locally (optional)
+
+`azd ai agent run` reads `TOOLBOX_ENDPOINT` from `.env`, which still holds your Step 4 version 1. So locally TravelBuddy keeps its function tools, web search, Code Interpreter, and flights — but has **no knowledge base tool**. That's by design: the knowledge base connection uses the deployed agent's own identity, which doesn't exist on your machine (see the note under step 1).
+
+To test retrieval on your machine anyway, give a **separate, local-only** toolbox a second knowledge base connection that uses **your** sign-in instead (`--auth-type user-entra-token`). The deployed agent and its toolbox are untouched. Run it from the repo root:
+
+If you already created the local toolbox in an earlier attempt, delete that local toolbox first with `azd ai toolbox delete "${WORKSHOP_RESOURCE_PREFIX}-local-toolbox" --force` (or its PowerShell equivalent below). The connection command uses `--force` so it can update the existing local connection.
+
+<!-- terminal -->
+```bash
+# bash / zsh — run from the repo root
+set -a; source .env; set +a
+
+azd ai connection create "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp-local" \
+  --kind remote-tool \
+  --target "$KNOWLEDGE_BASE_MCP_ENDPOINT" \
+  --auth-type user-entra-token \
+  --audience https://search.azure.com \
+  --metadata "ApiType=Azure" \
+  --force
+
+azd ai toolbox create "${WORKSHOP_RESOURCE_PREFIX}-local-toolbox" \
+  --from-file travel_toolbox/toolbox.yaml
+
+azd ai toolbox connection add "${WORKSHOP_RESOURCE_PREFIX}-local-toolbox" \
+  "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp-local"
+```
+
+<!-- terminal -->
+```powershell
+# PowerShell — run from the repo root
+Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
+  $name, $value = $_ -split '=', 2
+  Set-Item "Env:$($name.Trim())" $value.Trim().Trim('"').Trim("'")
+}
+
+azd ai connection create "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-kb-mcp-local" `
+  --kind remote-tool `
+  --target $env:KNOWLEDGE_BASE_MCP_ENDPOINT `
+  --auth-type user-entra-token `
+  --audience https://search.azure.com `
+  --metadata "ApiType=Azure" `
+  --force
+
+azd ai toolbox create "$($env:WORKSHOP_RESOURCE_PREFIX)-local-toolbox" `
+  --from-file travel_toolbox/toolbox.yaml
+
+azd ai toolbox connection add "$($env:WORKSHOP_RESOURCE_PREFIX)-local-toolbox" `
+  "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-kb-mcp-local"
+```
+
+The last command prints version 2 of the local toolbox and its `Endpoint:`. Then:
+
+1. In `.env`, **note your current `TOOLBOX_ENDPOINT`** (the Step 4 version 1), then replace it with that local `Endpoint:`.
+2. If you previously created the knowledge source before correcting the index name in `.env`, run `uv run python travel_indexer/provision_kb.py` from the repo root now. It updates the knowledge source and knowledge base to match the configured index.
+3. Run `azd ai agent run`, and from a second terminal `azd ai agent invoke --local "What does our destinations knowledge base say about Lisbon?"`. Expect a knowledge base tool call and, when the index contains the sample document, an answer citing `TravelBuddy destinations: Lisbon`. Retrieval uses **your** Entra identity. Step 5 requires `Search Index Data Contributor` for uploading documents; that role includes document read, but this local retrieval recipe has not been verified with only that role.
+4. Before leaving this section or moving to Step 6, **restore the exact Step 4 endpoint in `.env`** and confirm `TOOLBOX_ENDPOINT` no longer points at the local toolbox. Then delete the local objects:
+
+   <!-- terminal -->
+   ```bash
+   azd ai toolbox delete "${WORKSHOP_RESOURCE_PREFIX}-local-toolbox" --force
+   azd ai connection delete "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp-local" --force
+   ```
+
+   <!-- terminal -->
+   ```powershell
+   azd ai toolbox delete "$($env:WORKSHOP_RESOURCE_PREFIX)-local-toolbox" --force
+   azd ai connection delete "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-kb-mcp-local" --force
+   ```
+
+Never point the **deployed** agent at the local toolbox: its connection signs in as the caller, not as the agent. If the OctoTrip flights server refuses calls (`403`), the local toolbox's whole tool list fails too — see [Step 4's troubleshooting](.workshop/docs/steps/04-toolbox.md#octotrip-refuses-calls-and-every-toolbox-tool-fails).
+
 ## Try it
 
 Run each scenario on the **deployed** agent and start each one with `--new-session` (or **New Session** in the Playground), so earlier answers can't leak into it. Follow-ups stay in the same session on purpose — they are the multi-turn tests.
@@ -549,8 +638,8 @@ Look for a knowledge base `execute_tool` span in **Traces**. If there's none:
 
 Two known causes:
 
-- **`.env` points at the new toolbox version.** Locally you're signed in as yourself, and the knowledge base's agentic-identity connection rejects a user token. The toolbox then fails its **entire** tool list with error `-32007` (`AgenticIdentityToken auth type ... requires AgentInstanceClientId and AgentBlueprintClientId, or an ApplicationName`). Put the Step 4 version 1 endpoint back in `.env` and test the knowledge base on the deployed agent.
-- **The OctoTrip flights server is refusing calls** (for example `403`). One failing MCP server fails the whole tool list too. Swap in the mock as described in [Step 4's troubleshooting](.workshop/docs/steps/04-toolbox.md#octotrip-refuses-calls-and-every-toolbox-tool-fails), then add the knowledge base to the recreated toolbox again with only the `azd ai toolbox connection add` command from [4. Add the knowledge base to your toolbox](#4-add-the-knowledge-base-to-your-toolbox) (the project connection still exists), and point the azd env's `TOOLBOX_ENDPOINT` at the version it prints.
+- **`.env` points at the new toolbox version, or at a toolbox with the agentic-identity connection.** Locally you're signed in as yourself, and the knowledge base's agentic-identity connection rejects a user token. The toolbox then fails its **entire** tool list with error `-32007` (`AgenticIdentityToken auth type ... requires AgentInstanceClientId and AgentBlueprintClientId, or an ApplicationName`). `TOOLBOX_ENDPOINT` in `.env` must stay on the Step 4 version 1 (the new version belongs in `TOOLBOX_ENDPOINT_V2`), or point at the [local toolbox](#run-it-locally-optional) whose connection uses your sign-in. Test the agentic knowledge base on the deployed agent.
+- **The OctoTrip flights server is refusing calls** (for example `403`). One failing MCP server fails the whole tool list too. Swap in the mock as described in [Step 4's troubleshooting](.workshop/docs/steps/04-toolbox.md#octotrip-refuses-calls-and-every-toolbox-tool-fails), then add the knowledge base to the recreated toolbox again with only the `azd ai toolbox connection add` command from [4. Add the knowledge base to your toolbox](#4-add-the-knowledge-base-to-your-toolbox) (the project connection still exists), and put the version it prints in `.env` as `TOOLBOX_ENDPOINT_V2` and copy it to the azd env again (step 1 of [Run and deploy](#run-and-deploy-travelbuddy)).
 
 ### `403` or `Forbidden` when running `provision_index.py` or `provision_kb.py`
 
