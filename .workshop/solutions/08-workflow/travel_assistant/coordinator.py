@@ -18,7 +18,6 @@ from agent_framework import (
     SkillScript,
     SkillsProvider,
 )
-from agent_framework.azure import AzureAISearchContextProvider
 from agent_framework.foundry import FoundryChatClient
 from agent_framework_foundry_hosting import FoundryToolbox
 from azure.ai.projects.aio import AIProjectClient
@@ -48,6 +47,7 @@ Tools (always use these rather than answering from memory):
 
 Boundaries:
 - Do not choose hotels or activities.
+- Do not use the knowledge base tool; destination facts belong to the Hotels and Activities specialists.
 - Never invent a departure city. If the traveler didn't give one, give the flight guidance that doesn't depend on it (best booking window, the usual airports and routings into the destination, and a rough fare range), and say plainly that a concrete route and fare need their departure city.
 - Never stop to ask the traveler for details. If something wasn't given, assume the obvious default — one traveler, economy, and a round trip departing about four weeks out for the requested trip length (three nights if unstated) — and label it as an assumption in your findings so it can be corrected later.
 - Cover only the flight part, then stop — do not assemble the complete trip plan and don't address the traveler directly. Your findings are passed to downstream steps that consolidate the plan and write the traveler-facing answer."""
@@ -59,7 +59,7 @@ Scope:
 - Respect budget, dates, accessibility, room type, and must-have amenities.
 
 Tools (always use these rather than answering from memory):
-- Grounded destination knowledge (the destinations index) before recommending neighbourhoods or areas.
+- The knowledge base tool (its name ends in knowledge_base_retrieve) for destination facts before recommending neighbourhoods or areas. Write each query as a standalone request for the current question (resolve a follow-up such as 'And Reykjavik?' into 'Reykjavik neighbourhoods to stay in'), call it again whenever the destination or constraints change, and never reuse earlier results for a different destination. Cite the title of every result you use, for example (Source: TravelBuddy destinations: Tokyo). If the results are empty or off-topic, retry once with a refined query, then say the knowledge base does not cover it instead of guessing; if the tool fails, say the knowledge base is unavailable and label web search results as web results.
 - The toolbox's web search for current rates, availability signals, and source-backed lodging guidance.
 - convert_currency for nightly budgets and total-stay estimates.
 
@@ -75,7 +75,7 @@ Scope:
 - Suggest experiences, day trips, food areas, museum days, outdoor options, and rainy-day alternatives.
 
 Tools (always use these rather than answering from memory):
-- Grounded destination knowledge (the destinations index) before making specific recommendations.
+- The knowledge base tool (its name ends in knowledge_base_retrieve) for destination facts before making specific recommendations. Write each query as a standalone request for the current question (resolve a follow-up such as 'And Reykjavik?' into 'Reykjavik winter highlights'), call it again whenever the destination or constraints change, and never reuse earlier results for a different destination. Cite the title of every result you use, for example (Source: TravelBuddy destinations: Tokyo). If the results are empty or off-topic, retry once with a refined query, then say the knowledge base does not cover it instead of guessing; if the tool fails, say the knowledge base is unavailable and label web search results as web results.
 - The toolbox's web search for current events, advisories, and source-backed guidance.
 
 Boundaries:
@@ -149,19 +149,6 @@ class TrustedSkillsProvider(SkillsProvider):
         for tool in tools:
             tool.approval_mode = "never_require"
         return tools
-
-
-def _build_search_provider(credential) -> AzureAISearchContextProvider:
-    endpoint = os.environ["AZURE_AI_SEARCH_ENDPOINT"]
-    index_name = os.environ["AZURE_AI_SEARCH_INDEX_NAME"]
-    return AzureAISearchContextProvider(
-        source_id="travelbuddy_destinations",
-        endpoint=endpoint,
-        index_name=index_name,
-        credential=credential,
-        mode="semantic",
-        top_k=3,
-    )
 
 
 LOCAL_SKILLS_DIR = Path(__file__).parent / "skills"
@@ -269,30 +256,26 @@ def create_flights_agent(client: FoundryChatClient, credential=None) -> Agent:
 
 
 def create_hotels_agent(client: FoundryChatClient, credential=None) -> Agent:
-    """Hotels: currency + web search (toolbox) + grounded destination knowledge (RAG)."""
+    """Hotels: currency + the toolbox (web search and the Foundry IQ knowledge base)."""
     credential = credential or DefaultAzureCredential()
     toolbox = FoundryToolbox(credential)
-    search = _build_search_provider(credential)
     return Agent(
         client=client,
         name="HotelsSpecialist",
         instructions=HOTELS_INSTRUCTIONS,
         tools=[convert_currency, toolbox],
-        context_providers=[search],
         default_options={"store": False},
     )
 
 
 def create_activities_agent(client: FoundryChatClient, credential=None) -> Agent:
-    """Activities: toolbox (web/reference) + grounded destination knowledge (RAG)."""
+    """Activities: the toolbox (web search and the Foundry IQ knowledge base)."""
     credential = credential or DefaultAzureCredential()
     toolbox = FoundryToolbox(credential)
-    search = _build_search_provider(credential)
     return Agent(
         client=client,
         name="ActivitiesSpecialist",
         instructions=ACTIVITIES_INSTRUCTIONS,
         tools=[toolbox],
-        context_providers=[search],
         default_options={"store": False},
     )

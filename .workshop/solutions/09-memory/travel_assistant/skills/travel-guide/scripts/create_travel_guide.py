@@ -5,8 +5,8 @@
 # https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/agent-framework/responses/07-skills/skills/travel-guide
 #
 # This workshop version keeps the upstream day-by-day itinerary workflow and adds a
-# `--source-summary` input so grounded facts retrieved from the destinations index
-# (Azure AI Search / RAG) are rendered directly into the generated PDF guide.
+# `--source-summary` input so grounded facts retrieved from the destinations knowledge
+# base (Foundry IQ, through the toolbox) are rendered directly into the generated PDF guide.
 #
 # Licensed under the MIT License:
 #

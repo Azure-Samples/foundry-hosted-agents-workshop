@@ -1,340 +1,466 @@
-# Step 5 — Ground TravelBuddy in your own data with RAG (Azure AI Search)
+# Step 5 — Ground TravelBuddy in your own data with Foundry IQ (through your toolbox)
 
-> **Goal:** add **retrieval-augmented generation (RAG)** so TravelBuddy answers destination questions from a curated **Azure AI Search** index instead of the model's memory — while keeping the Step 4 function tools and Foundry Toolbox intact.
+> **Goal:** add **retrieval-augmented generation (RAG)** so TravelBuddy answers destination questions from **your own** curated Azure AI Search index, through a **Foundry IQ knowledge base** that joins your Step 4 **Foundry Toolbox** as one more tool — keeping the function tools and the rest of the toolbox intact.
 
 ## What you'll learn
 
 - What **RAG** is, and why grounding beats relying on the model's training data for facts you own
-- The difference between a **context provider** (runs *before* the model, injects grounding) and a **tool** (the model *chooses* to call it)
-- How `AzureAISearchContextProvider` retrieves the top matching records and adds them to context on every turn
-- Why the search index is built **out-of-band** (once, by a script) so your deployment shape doesn't change — no new azd-managed resources, no `azd provision`
-- How to keep the Step 4 tools + toolbox working while layering retrieval on top
+- What **Foundry IQ** adds on top of a search index: a **knowledge source** that points at your index and a **knowledge base** that exposes retrieval as an MCP tool
+- Why TravelBuddy retrieves through a **tool it chooses to call** rather than a **context provider** that runs before every turn — and what that changes in a multi-turn conversation
+- How to make the agent write a **standalone query** for each question, retrieve **fresh** evidence when the topic changes, and **cite** what it used
+- How to add a tool to an existing toolbox as a **new toolbox version**, keep the Step 4 version as your rollback, and check whether the new tool **requires approval**
+- Which identity does what: **you** build the index and knowledge base, the deployed agent's **instance identity** reads them through an **agentic-identity** connection — no keys anywhere
 
 ## What's already in the repo
 
 - `travel_assistant/main.py`, `travel_assistant/tools.py`, `travel_assistant/requirements.txt`, and the repo-root `azure.yaml` — carried over from Step 4 (TravelBuddy with the three function tools **and** the Foundry Toolbox). Nothing was deleted when you advanced.
 - `travel_assistant/data/itinerary.csv` — the Step 4 sample itinerary for Code Interpreter.
-- `travel_indexer/` — a **new sibling folder** (delivered when you advanced) that holds everything the index needs, *outside* the agent's packaged folder:
-  - `travel_indexer/data/destinations.json` — a small seed of curated destination records (city, country, summary, highlights). This is the corpus you'll index.
-  - `travel_indexer/provision_index.py` — a complete, one-shot script that creates the Search index and uploads the destinations. You run it once, out-of-band. It needs no separate dependencies: `azure-search-documents`, `azure-identity`, and `python-dotenv` are already in the environment you built from `travel_assistant/requirements.txt`.
-- `travel_toolbox/toolbox.yaml` — the toolbox definition from Step 4, still a sibling of `travel_assistant/`. Unchanged this step.
+- `travel_indexer/` — a **new sibling folder** (delivered when you advanced) that holds the out-of-band setup, *outside* the agent's packaged folder:
+  - `travel_indexer/data/destinations.json` — a small seed of curated destination records (city, country, summary, highlights). This is the corpus you index.
+  - `travel_indexer/provision_index.py` — creates **your** Search index (with a semantic configuration) and uploads the destinations.
+  - `travel_indexer/provision_kb.py` — creates **your** knowledge source and knowledge base on top of that index and prints the knowledge base's MCP endpoint as a `KNOWLEDGE_BASE_MCP_ENDPOINT` line for `.env`.
 
-**Why the indexer lives in `travel_indexer/`, not in `travel_assistant/`.** `azd` uploads **only** `travel_assistant/` (the `project:` of the `travel-buddy` service in `azure.yaml`) as the deployed agent's source package. The index is built once, offline — the provisioning script and its source JSON are *tooling*, not part of the running agent — so they live in a sibling folder that is never included in the upload. This is the same reason `travel_toolbox/` sits outside `travel_assistant/`. At runtime the agent reaches the finished index over the network; it never needs `provision_index.py` or `destinations.json` on disk.
+  Both scripts are complete — you read and run them, you don't write them. They need no extra install: `azure-search-documents`, `azure-identity`, and `python-dotenv` are already in the environment you built from `travel_assistant/requirements.txt`.
+- `travel_toolbox/toolbox.yaml` — the toolbox definition from Step 4. **Unchanged**: you add the knowledge base to the **live** toolbox with `azd ai toolbox connection add`, not by editing this file.
 
-In this step you make **delta-only** edits: provision the index once, set **two** new environment variables (`AZURE_AI_SEARCH_ENDPOINT`, `AZURE_AI_SEARCH_INDEX_NAME`), add an `AzureAISearchContextProvider` to `main.py`'s `context_providers`, append two grounding sentences to the instructions, and update `azure.yaml` (metadata plus two `env` entries). You keep your function tools and toolbox — you only add what RAG needs.
+**Why the scripts live in `travel_indexer/`, not in `travel_assistant/`.** `azd` uploads **only** `travel_assistant/` (the `project:` of the `travel-buddy` service in `azure.yaml`) as the deployed agent's source package. The index and knowledge base are built once, offline — the scripts and their source JSON are *tooling*, not part of the running agent — so they live in a sibling folder that is never uploaded. This is the same reason `travel_toolbox/` sits outside `travel_assistant/`. At runtime the agent reaches the knowledge base through the toolbox; it never needs these files on disk, and it has no Search client or Search settings of its own.
+
+In this step you make **delta-only** edits: build your index and knowledge base once with the two scripts, add the knowledge base to your toolbox as a **new toolbox version**, append retrieval rules to the instructions in `main.py`, refresh the description and tags in `azure.yaml`, and point the azd env's `TOOLBOX_ENDPOINT` at the new version. The new `.env` values are read only by the scripts and `azd` commands, never by the agent. No new Python package, no new azd-managed resource, no `azd provision`.
 
 ## Prerequisites
 
-RAG needs an **Azure AI Search** resource. This is a **participant-provided** Azure resource — it is *not* declared in `azure.yaml` and *not* created by `azd provision`. Before you start:
+Foundry IQ runs on an **Azure AI Search** service. In this workshop **everyone shares one Search service** (your facilitator provides it, or you bring your own); each participant creates their **own** index, knowledge source, and knowledge base in it, named with your `WORKSHOP_RESOURCE_PREFIX`. The service is *not* declared in `azure.yaml` and *not* created by `azd provision`. Before you start, check:
 
-- An Azure AI Search service (Basic tier or higher). Copy its endpoint (e.g. `https://<name>.search.windows.net`).
-- Role assignments on that service so `DefaultAzureCredential` works without keys. `provision_index.py` both **creates the index definition** and **uploads documents**, which are two different permissions:
-  - **`Search Service Contributor`** — create/delete the index definition.
-  - **`Search Index Data Contributor`** — upload the destination documents (and query them locally).
+- **The Search service** is **Basic tier or higher** and you have its endpoint (`https://<search-name>.search.windows.net`).
+- **API access control** on the service (Azure portal → your Search service → **Settings → Keys**) is **Role-based access control** or **Both**. With **API keys** only, every keyless call in this step fails with `403`. See [Search RBAC](https://learn.microsoft.com/azure/search/search-security-rbac).
+- **Semantic ranker** is enabled on the service (the **Free** plan is enough). Foundry IQ ranks results with it, and the service must be in a [region that supports agentic retrieval](https://learn.microsoft.com/azure/search/search-region-support).
+- **Room for one more knowledge base.** A Search service holds a limited number of knowledge sources and knowledge bases, and each participant adds one of each ([limits](https://learn.microsoft.com/azure/search/search-limits-quotas-capacity#agentic-retrieval-limits)):
 
-  These two roles are for **you** (your `az login` user) — they let you provision the index and run TravelBuddy locally. The **deployed** agent queries Search under a *different* identity that only exists after you deploy, so you grant it read access (`Search Index Data Reader`, least privilege) in [step 5](#run-and-deploy-travelbuddy), not here.
+  | Search tier | Knowledge sources / knowledge bases per service |
+  |---|---|
+  | Free | 3 |
+  | Basic | 15 (5 for Basic services created before April 3, 2024) |
+  | S1 | 50 |
+  | S2 / S3 | 200 |
 
-<!-- terminal -->
-```bash
-SCOPE="/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.Search/searchServices/<search-name>"
-USER_ID="$(az ad signed-in-user show --query id -o tsv)"
-az role assignment create --assignee "$USER_ID" --role "Search Service Contributor" --scope "$SCOPE"
-az role assignment create --assignee "$USER_ID" --role "Search Index Data Contributor" --scope "$SCOPE"
-```
+  A larger class needs S1 or higher. Retrieval is also metered: on the default **Free** agentic retrieval plan the service gets a monthly allowance, and once it's used, retrieval answers `HTTP 402` until the next month or until someone switches the service to the **Standard** (pay-as-you-go) plan — see [enable or disable agentic retrieval](https://learn.microsoft.com/azure/search/agentic-retrieval-how-to-enable-disable).
+- **Your roles.** The two scripts create the index, knowledge source, and knowledge base (service management) **and** upload documents (data) — two different permissions on the Search service:
+  - **`Search Service Contributor`** — create and delete the index, knowledge source, and knowledge base definitions.
+  - **`Search Index Data Contributor`** — upload the destination documents.
 
-<!-- terminal -->
-```powershell
-# PowerShell
-$SCOPE = "/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.Search/searchServices/<search-name>"
-$USER_ID = az ad signed-in-user show --query id -o tsv
-az role assignment create --assignee $USER_ID --role "Search Service Contributor" --scope $SCOPE
-az role assignment create --assignee $USER_ID --role "Search Index Data Contributor" --scope $SCOPE
-```
+  You also add a **project connection** in Foundry, which needs the **`Foundry Project Manager`** role on your project that you already hold from [Step 0](.workshop/docs/steps/00-intro.md) (`Foundry User` can use connections but not [add them](https://learn.microsoft.com/azure/foundry/how-to/connections-add#prerequisites)).
+
+  These roles are for **you** (your `az login` user). The **deployed** agent reads the knowledge base under its **own** identity; you grant it read-only access (`Search Index Data Reader`) in [Run and deploy](#run-and-deploy-travelbuddy), not here.
+
+  <!-- terminal -->
+  ```bash
+  # bash / zsh
+  SCOPE="/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.Search/searchServices/<search-name>"
+  USER_ID="$(az ad signed-in-user show --query id -o tsv)"
+  az role assignment create --assignee "$USER_ID" --role "Search Service Contributor" --scope "$SCOPE"
+  az role assignment create --assignee "$USER_ID" --role "Search Index Data Contributor" --scope "$SCOPE"
+  ```
+
+  <!-- terminal -->
+  ```powershell
+  # PowerShell
+  $SCOPE = "/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.Search/searchServices/<search-name>"
+  $USER_ID = az ad signed-in-user show --query id -o tsv
+  az role assignment create --assignee $USER_ID --role "Search Service Contributor" --scope $SCOPE
+  az role assignment create --assignee $USER_ID --role "Search Index Data Contributor" --scope $SCOPE
+  ```
+
+  > **Can't assign roles yourself?** `az role assignment create` needs permission to assign roles on the Search service (`Microsoft.Authorization/roleAssignments/write`). **Owner**, **User Access Administrator**, and **Role Based Access Control Administrator** have it; the Search roles above don't. In a class you usually don't have it, so send your facilitator your object ID (`az ad signed-in-user show --query id -o tsv`) and ask them to run these two assignments for you — and later the agent's grant in [Run and deploy](#run-and-deploy-travelbuddy). A facilitator can [delegate this narrowly](https://learn.microsoft.com/azure/role-based-access-control/delegate-role-assignments-overview): **Role Based Access Control Administrator** on the Search service only, with a condition that allows assigning just `Search Service Contributor`, `Search Index Data Contributor`, and `Search Index Data Reader`.
+  >
+  > **Your prefix is a naming rule, not a security boundary.** Search has no per-object role for knowledge sources or knowledge bases, so `Search Service Contributor` lets every participant create, change, and delete **any** index, knowledge source, or knowledge base on the shared service — and read its admin keys ([Search roles](https://learn.microsoft.com/azure/search/search-security-rbac)). Only touch objects whose names start with your `WORKSHOP_RESOURCE_PREFIX`; `.workshop/scripts/cleanup.py` deletes nothing else. Use a shared service only for a class of people you trust, and give each participant their own service when the data matters.
+
+- **Up-to-date Foundry extensions for azd.** This step uses `azd ai connection` and `azd ai toolbox connection add`, which ship in the `microsoft.foundry` extension bundle you installed in [Step 0](.workshop/docs/steps/00-intro.md). Upgrade it first: `azd ext upgrade microsoft.foundry` (this also upgrades the extensions it bundles). Then run `azd ext list --installed` and check that `azure.ai.connections` is **1.0.1 or newer** and `azure.ai.toolboxes` is **1.1.0 or newer** — the versions this step was tested with (on azd 1.40.0).
 
 ## Concept (5-min read)
 
 Large language models are confident but stale: they only know what was in their training data, and they'll happily invent details about a destination they've never seen your notes on. **Retrieval-augmented generation (RAG)** fixes this by splitting the problem into two halves:
 
-1. **Index once (offline).** You take the data you own — here, a JSON file of destination records — and load it into a search index. Each record becomes a searchable document. This is `provision_index.py`, and it runs once, out-of-band, exactly like the toolbox in Step 4.
-2. **Retrieve every turn (online).** On each user message, a **context provider** runs a search against that index, pulls back the top matching records, and injects them into the model's context *before* the model responds. Each record arrives labelled with its source id (`[Source: lisbon] ...`), giving the model your text to answer from and a handle to point back at.
+1. **Index once (offline).** You load the data you own — here, a JSON file of destination records — into a search index, one searchable document per record. Foundry IQ then wraps the index in a **knowledge source** (a pointer to the index; no data is copied) and a **knowledge base** (the retrieval endpoint agents call). You run both scripts once, out-of-band, exactly like you created the toolbox in Step 4.
+2. **Retrieve on demand (online).** When TravelBuddy needs destination facts, it calls the knowledge base's one MCP tool, `knowledge_base_retrieve`, with a query it wrote for the current question. The knowledge base searches your index, reranks with the semantic ranker, and returns the best passages, each with a **title** the agent cites.
 
-> **What's a "turn"?** One user message plus the agent's reply to it — a single `agent.run()`, one call to the agent's `/responses` endpoint. A **session** is the sequence of turns that make up one conversation. Note that a turn can contain *several* model round-trips when the model calls tools; the context provider still runs **once** per turn, before the first of them, and the records it injects stay in context for the rest of the turn.
->
-> Keep *when* the provider runs separate from *what it searches with*. It fires once per **turn**, but in semantic mode it joins **every non-empty user/assistant message the host hands it** (`context.input_messages`) into a single query string — and in the hosted runtime you're using here, that's the whole conversation replayed so far. So the records it injects reflect the session, not just the question you asked. The injected block itself is *not* persisted into the conversation: every turn gets exactly one freshly retrieved set. That difference is the single most surprising thing about this step; see the note under [Try it](#try-it).
+> **What's a "turn"?** One user message plus the agent's reply to it — one call to the agent's `/responses` endpoint. A **session** is the sequence of turns that make up one conversation. A turn can contain *several* model round-trips when the model calls tools, so the agent can retrieve, read the results, and retrieve again — all in one turn.
 
-The key mental model is **context provider vs. tool**:
+### Why not a context provider?
 
-- A **tool** (Step 2 functions, Step 4 toolbox) is something the model *decides* to call, mid-turn, when it reasons that it needs to. Retrieval is not guaranteed.
-- A **context provider** runs *automatically, before* the model sees the turn. `AzureAISearchContextProvider` always runs the search and injects what it finds, so the model can't "forget" to look at your data — though it's still the model's job to *use* what it was handed.
+The Agent Framework also ships a ready-made way to ground an agent in Azure AI Search: the `AzureAISearchContextProvider`. A **context provider** runs *automatically, before* the model sees each turn, searches, and injects what it finds. That guarantees a search every turn — but **what it searches with** matters. In semantic mode, the provider joins every user and assistant message the host hands it into **one** query string, and the hosted runtime hands it the whole conversation so far:
 
-That reliability has one cost worth knowing up front: because a provider shapes the **request** rather than appearing in the model's **output**, retrieval leaves no trace in the Playground's **View run info** — a tool call shows up there as a `function_call` item, an injected context block does not. To see what was retrieved, log it yourself (see the note under [Try it](#try-it)).
+```python
+# AzureAISearchContextProvider.before_run (agent-framework)
+filtered_messages = [m for m in context.input_messages
+                     if m.text.strip() and m.role in ["user", "assistant"]]
+if self.mode == "semantic":
+    query = "\n".join(msg.text for msg in filtered_messages)   # the whole history
+```
 
-That's why RAG is a provider, not a tool: grounding should be reliable, not optional. TravelBuddy keeps all four Step 4 tools (weather, local time, currency, toolbox) — those still fire when the model needs live actions — and *adds* retrieval as a provider so factual destination answers come from your index.
+Ground TravelBuddy with that provider (plus a small debug provider that logs each query), ask about Tokyo, then follow up with `And about Paris?`, and the second query carries the first question, the agent's **entire** Tokyo answer, and only then the three new words:
+
+```text
+[RAG] query='What can I do in Tokyo from the index?'
+[RAG] hits=['[Source: marrakech] ...', '[Source: tokyo] ...', '[Source: vancouver] ...']
+
+[RAG] query='What can I do in Tokyo from the index?\nFrom the Tokyo index, you can
+             focus on:\n- Quiet gardens\n- Neon crossings\n- Tiny restaurants\n ...
+             \nAnd about Paris?'
+[RAG] hits=['[Source: tokyo] ...', '[Source: marrakech] ...', '[Source: vancouver] ...']
+```
+
+![TravelBuddy grounded with AzureAISearchContextProvider instead of Foundry IQ: Foundry Toolkit Hosted Agent Playground showing a two-turn TravelBuddy session — a Tokyo question answered from the index, then a Paris follow-up — beside the Session Details Logs pane, where a debug provider prints the RAG query and hits for each turn: the first query is just the question, while the second contains that question, the agent's entire Tokyo answer, and the new Paris one](.workshop/docs/assets/05-rag-query-accumulation.png)
+
+That trace shows the two risks of automatic retrieval in a long conversation:
+
+- **Retrieval contamination** — earlier turns shape the new query, so results drift toward what you already discussed (Tokyo is rank 1 for a Paris question).
+- **Generation contamination** — earlier retrieved facts stay in the conversation and can colour the next answer, even when the new retrieval is correct.
+
+Neither is an inherent flaw of context providers — a provider *can* be written to search with only the latest question — but you would have to build, test, and maintain that yourself. This step puts retrieval in a **tool** instead:
+
+| | Context provider (`AzureAISearchContextProvider`) | Foundry IQ through the toolbox (this step) |
+|---|---|---|
+| When retrieval runs | Automatically, before every turn | When the agent decides it needs facts |
+| Query | Built by the provider (here: the whole conversation) | Written by the agent for the current question |
+| How results arrive | Injected ahead of the conversation | As a tool result the agent asked for |
+| Retrieval pipeline | Your code (`top_k`, mode, filters) | Managed by Foundry IQ (search, semantic rerank, titles for citations) |
+| Visibility | Invisible unless you log it | Every call is a tool span in **Traces**, with its query and results |
+| Reuse | One provider per agent | One knowledge base any agent or toolbox can use |
+| Cost | A search every turn | A search only when called |
+
+Two honest trade-offs come with the tool:
+
+- **Retrieval is optional.** A tool is called when the *model* decides to. TravelBuddy's instructions tell it exactly when to retrieve, which is enough for a travel assistant — but if your application must **guarantee** retrieval on every request, use a deterministic step (or a context provider) instead.
+- **Tool results stay in the session.** The hosted runtime keeps each tool call **and its result** in the conversation history, so old results are still visible to the model on later turns. Using a tool makes retrieval explicit; it does not erase history. That's why the instructions you add tell TravelBuddy to retrieve again whenever the destination changes and never to reuse earlier results for a different destination — and why each test below starts a new session.
+
+### Where everything lives, and who calls what
 
 ```mermaid
 flowchart LR
-    U[User turn] --> CP[AzureAISearchContextProvider]
-    CP -->|top-k destination records| CTX[Model context]
-    U --> CTX
-    CTX --> M[TravelBuddy model]
-    M -->|may call| T[Function tools + Foundry Toolbox]
-    T --> M
-    M --> R[Grounded answer]
-    subgraph offline [Run once, out-of-band]
-      DJ[travel_indexer/data/destinations.json] --> PI[travel_indexer/provision_index.py] --> IDX[(Azure AI Search index)]
-    end
-    IDX -. queried per turn .-> CP
+  subgraph offline["Once, from your laptop (signed in as you)"]
+    J["destinations.json"] -->|"provision_index.py"| I[("Search index<br/>your-prefix-destinations")]
+    I -->|"provision_kb.py"| KS["Knowledge source<br/>your-prefix-destinations-ks"]
+    KS --> KB["Knowledge base<br/>your-prefix-travel-kb"]
+  end
+  subgraph online["On demand, deployed (as the agent's instance identity)"]
+    U["Traveler"] --> A["TravelBuddy<br/>hosted agent"]
+    A -->|"MCP tool call"| T["Foundry Toolbox<br/>new version"]
+    T -->|"agentic-identity connection"| M["Knowledge base MCP endpoint<br/>knowledge_base_retrieve"]
+  end
+  M --> KB
 ```
 
-### Three ways to wire retrieval
+- **You** run the two scripts with your own Entra ID sign-in (`DefaultAzureCredential`), using the roles from [Prerequisites](#prerequisites).
+- **The deployed agent** never talks to Search directly. It calls the toolbox; the toolbox calls the knowledge base's MCP endpoint through a **project connection** whose auth type is **agentic identity** — a token for the agent's **instance identity**, with audience `https://search.azure.com`. That identity gets `Search Index Data Reader`, nothing broader. No key, secret, or connection string is involved anywhere.
+- **The traveler's identity is not passed to Search.** Search sees the agent, so every TravelBuddy user can retrieve every document in your index, and a service-scope reader can read **every** index on the shared service. Keep workshop data non-sensitive; permission-aware retrieval per user is a different setup, out of scope here.
+- The knowledge base is **model-free**: minimal reasoning effort and extractive output. TravelBuddy already writes the query and composes the answer, so the knowledge base only retrieves and ranks — it needs no model deployment and no role on your Foundry resource.
 
-This step builds the first row. The other two solve the limits you'll meet in [Try it](#try-it), and both are covered later in this doc:
+Helpful references:
 
-| | Semantic provider *(this step)* | Agentic provider + Foundry IQ | Retrieval as an MCP tool |
-|---|---|---|---|
-| **Who triggers retrieval** | framework, every turn | framework, every turn | the **model**, when it judges it needs to |
-| **Query it searches with** | every non-empty user/assistant message replayed, joined into one string | the last *N* messages; at `low`/`medium` reasoning effort an LLM splits them into sub-queries (`minimal` skips planning and queries directly) | whatever the model passes as an argument |
-| **Several topics at once** | competes for the same `top_k` slots | sub-queries run in parallel, then reranked and merged | one call per topic, when the model makes them |
-| **Extra infrastructure** | none — just the index | knowledge base (+ a query-planning model) | an MCP server you host |
-| **Retrieval automatic?** | yes | yes | **no** — the model can skip the call |
-| **Good for** | a focused corpus and predictable cost | many sources, permission-aware access, complex questions | model-driven, per-entity lookups |
-
-The trade is straightforward: providers always retrieve but own the query, so a poor query is invisible to the model; a tool hands query-writing to the model, which helps multi-topic questions but makes retrieval optional. Foundry IQ buys back the query quality *without* making retrieval optional — at the cost of a managed knowledge base. Both alternatives are **optional** side-paths, written up at the end of this step, and both are 🧪 experimental — not tested against this workshop's deployment: [Foundry IQ & agentic retrieval](#where-this-goes-next-foundry-iq--agentic-retrieval) and [Retrieval as an MCP tool](#retrieval-as-an-mcp-tool).
-
-### Why there's no embedding model here
-
-If you've seen RAG before, you might expect an **embedding model** turning each record into a vector for similarity search. This workshop deliberately does **not** use one, and it's worth understanding why:
-
-- **The corpus is tiny and curated.** Ten short, well-written destination records match reliably on **keyword (full-text) search** alone. `provision_index.py` defines a single searchable `content` field with the `standard.lucene` analyzer, so Azure AI Search ranks results with **BM25** — classic lexical relevance. No vectors, no embedding deployment, no extra cost or infrastructure.
-- **`mode="semantic"` here is still keyword search.** The `AzureAISearchContextProvider` accepts `mode="semantic"`, but that name refers to its search *code path*, not to the Azure AI Search **semantic ranker**. Because our index has **no vector field** and we pass **no `semantic_configuration_name`**, the provider auto-detects "no vector fields" and falls back to a plain BM25 query. You get simple, predictable, zero-dependency retrieval — ideal for a first RAG lesson.
-
-**When you'd add an embedding model (and how).** For large, unstructured, or paraphrase-heavy corpora, lexical search misses matches that don't share exact words ("aurora" vs. "northern lights"). Then you add **vector search**:
-
-1. Deploy an embedding model (e.g. `text-embedding-3-small`) in Azure OpenAI / Foundry Models.
-2. Add a vector field to the index and either wire up **integrated vectorization** (the index calls the embedding model for you) or pass an `embedding_function` to the provider. The provider **auto-discovers** the vector field and switches to hybrid (keyword + vector) retrieval.
-3. Optionally enable the **semantic ranker** by adding a semantic configuration to the index and passing `semantic_configuration_name` — an L2 reranker that reorders the top results for relevance.
-
-None of that is required for TravelBuddy's ten records, so we keep Step 5 focused on the RAG *shape* (index once, retrieve every turn) rather than embedding plumbing. See the vector-search links under **Learn more**.
-
-**Learn more**
-
-- [Retrieval-augmented generation in Azure AI Search](https://learn.microsoft.com/azure/search/retrieval-augmented-generation-overview)
-- [Azure AI Search — full-text search & indexes](https://learn.microsoft.com/azure/search/search-what-is-azure-search)
-- [Vector search in Azure AI Search](https://learn.microsoft.com/azure/search/vector-search-overview)
-- [Integrated vectorization (index calls the embedding model for you)](https://learn.microsoft.com/azure/search/vector-search-integrated-vectorization)
-- [Semantic ranking in Azure AI Search](https://learn.microsoft.com/azure/search/semantic-search-overview)
-- [Role-based access for Azure AI Search](https://learn.microsoft.com/azure/search/search-security-rbac)
-- [Hosted agents in Microsoft Foundry](https://learn.microsoft.com/azure/ai-foundry/agents/)
-- [What are hosted agents? — Key concepts (agent identity vs. project managed identity)](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents#key-concepts)
-- [Agent identity concepts in Microsoft Foundry](https://learn.microsoft.com/azure/foundry/agents/concepts/agent-identity) — per-agent Entra identities and the runtime OAuth token exchange
-- [Hosted agent permissions reference](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agent-permissions) — project-MI platform permissions, and data-plane roles for downstream resources (Storage, **Azure AI Search**, Key Vault) on the calling/agent identity
-- [Manage hosted agents — retrieve the agent identity for role assignments](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-agent#retrieve-the-agent-identity-for-role-assignments) — `instance_identity.principal_id` retrieval
-- [Connect a Foundry IQ knowledge base to Foundry Agent Service](https://learn.microsoft.com/azure/foundry/agents/how-to/foundry-iq-connect#prerequisites) — the managed RAG path assigns Search roles to the **project managed identity** (unlike the in-code provider, which uses the agent identity)
-- [Credential chains in the Azure Identity library for Python (`DefaultAzureCredential`)](https://learn.microsoft.com/azure/developer/python/sdk/authentication/credential-chains) — why in-container code resolves the managed identity
-- [Authenticate Azure-hosted Python apps with a system-assigned managed identity](https://learn.microsoft.com/azure/developer/python/sdk/authentication/system-assigned-managed-identity)
-- [How managed identities work with Azure VMs (IMDS token endpoint)](https://learn.microsoft.com/entra/identity/managed-identities-azure-resources/how-managed-identities-work-vm)
-- [Upstream `11-azure-search-rag` hosted-agent sample](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/agent-framework/responses/11-azure-search-rag) — the sample this step is based on.
+- [What is Foundry IQ?](https://learn.microsoft.com/azure/foundry/agents/concepts/what-is-foundry-iq)
+- [Agentic retrieval overview](https://learn.microsoft.com/azure/search/agentic-retrieval-overview) and [RAG in Azure AI Search](https://learn.microsoft.com/azure/search/retrieval-augmented-generation-overview)
+- [Create a search index knowledge source](https://learn.microsoft.com/azure/search/agentic-knowledge-source-how-to-search-index) and [create a knowledge base](https://learn.microsoft.com/azure/search/agentic-retrieval-how-to-create-knowledge-base)
+- [Call the knowledge base MCP endpoint](https://learn.microsoft.com/azure/search/agentic-retrieval-how-to-retrieve#call-the-mcp-endpoint)
+- [Foundry Toolbox](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/toolbox) and [tool authentication](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/tool-authentication#configure-a-connection-for-each-authentication-type)
+- [Agent identity](https://learn.microsoft.com/azure/foundry/agents/concepts/agent-identity)
 
 ## Steps
 
-### 1. Review the destination corpus
+### 1. Look at the corpus
 
-Open `travel_indexer/data/destinations.json`. Each record is one destination:
+Open `travel_indexer/data/destinations.json`. Each record is a destination with a short summary and a few highlights — ten cities, from Lisbon to Auckland. For example:
 
 ```json
-// travel_indexer/data/destinations.json (excerpt)
-[
-  {
-    "id": "reykjavik",
-    "city": "Reykjavik",
-    "country": "Iceland",
-    "summary": "Compact, walkable capital that is the launch point for the Golden Circle and winter aurora tours.",
-    "highlights": ["Northern lights (Sep-Apr)", "Blue Lagoon geothermal spa", "Golden Circle day trips"]
-  }
-]
+{
+  "id": "reykjavik",
+  "city": "Reykjavik",
+  "country": "Iceland",
+  "summary": "A compact northern capital that works well as a base for winter lights, geothermal pools, coastal walks, and Golden Circle day trips.",
+  "highlights": [
+    "Book northern lights tours with a free re-try policy",
+    "Pack windproof layers even for short city walks",
+    "Use public pools for an affordable local geothermal experience"
+  ]
+}
 ```
 
-This is the data you own. Add or edit records freely — anything you index here becomes answerable, and re-running the provisioning script picks up your edits.
+This is the data you own. Add or edit records freely — anything you index here becomes answerable, and re-running the two scripts picks up your edits.
 
 The Lisbon record also carries a deliberately synthetic fact — `TravelBuddy's internal concierge desk code for Lisbon is LIS-CANARY-4718`. It's a **canary token**: an invented string the model has no ordinary reason to know, so if the agent returns it, that's a strong signal the answer came from retrieval. You'll use it under [Try it](#try-it). (For proof rather than a strong signal, invent your own token, index it, and never publish it — this one lives in a public template repository, so it can't be guaranteed absent from a future model's training data.)
 
-### 2. Provision the index (out-of-band)
+### 2. Build your index
 
-Open `travel_indexer/provision_index.py` and read it — you're expected to understand it, not just run it. It defines the index schema in `build_index()`, flattens each destination into a searchable document, and uploads them. The parts that matter:
+Open `travel_indexer/provision_index.py` and read it — you're expected to understand it, not just run it. The parts that matter:
 
-- **`content`** is the one **searchable** field. `load_destinations()` flattens each record's city, country, summary, and highlights into a single `content` string, so full-text search matches on all of it.
-- **`sourceName` / `sourceLink`** are stored as retrievable metadata for your own use. Note the context provider doesn't surface them: it injects the `content` field prefixed with `[Source: <id>]`, so the record **id** is what the model sees as the citation handle.
-- **`RECREATE = True`** deletes and rebuilds the index each run — convenient for the workshop. The script uses `merge_or_upload_documents`, so re-running is idempotent.
+- **`content`** is the searchable text. `load_destinations()` flattens each record's city, country, summary, and highlights into one string, so search matches on all of it.
+- **`sourceName`** holds a readable title per record, `TravelBuddy destinations: <City>`. The **semantic configuration** (`destinations-semantic`) makes it the **title** field and `content` the content field. Foundry IQ needs that configuration to rank results, and the title is what the knowledge base returns with each result — the citation TravelBuddy shows.
+- **`RECREATE = True`** deletes and rebuilds the index each run, which is convenient while you experiment. Search refuses to delete an index that a knowledge source still points at, so on a rebuild the script first removes **your** knowledge base and knowledge source (`delete_knowledge_layer`). **After every rerun of `provision_index.py`, run `provision_kb.py` again** — it recreates both under the same names, so your toolbox keeps working.
+- Documents are uploaded with `merge_or_upload_documents`, so re-running is idempotent.
 
-Set the two new variables in your `.env` file, then run the script once. The script calls `load_dotenv()`, so it reads `.env` from the repo root automatically — no `export` needed. It reuses the agent's environment — `azure-search-documents`, `azure-identity`, and `python-dotenv` are already installed from `travel_assistant/requirements.txt`, so no extra install is needed (Azure AI Search is out-of-band — this does not touch azd).
-
-Open `.env` at the repo root and fill in the two Step 5 variables:
+Open `.env` at the repo root and fill in the two Search variables of the Step 5 block. Leave `KNOWLEDGE_BASE_MCP_ENDPOINT` and `TOOLBOX_ENDPOINT_V2` empty for now — `provision_kb.py` prints the first in the next section, and `azd ai toolbox connection add` prints the second in [step 4](#4-add-the-knowledge-base-to-your-toolbox). Only the scripts and the `azd` commands in this step read these values — the agent reaches Search through the toolbox:
 
 ```dotenv
-# Step 5: Azure AI Search endpoint and index for RAG.
-AZURE_AI_SEARCH_ENDPOINT=https://<your-search>.search.windows.net
+# Step 5: Azure AI Search endpoint and index name for the Foundry IQ knowledge
+# base scripts in travel_indexer/, the knowledge base MCP endpoint that
+# provision_kb.py prints, and the toolbox version that adds the knowledge base.
+AZURE_AI_SEARCH_ENDPOINT=https://<search-name>.search.windows.net
 AZURE_AI_SEARCH_INDEX_NAME=<your-prefix>-destinations
+KNOWLEDGE_BASE_MCP_ENDPOINT=
+TOOLBOX_ENDPOINT_V2=
 ```
 
 Two things to get right:
 
 - The endpoint **must** start with `https://` (a plain `http://` or scheme-less value fails with `Bearer token authentication is not permitted for non-TLS protected (non-https) URLs`).
-- `.env` does **not** expand `${WORKSHOP_RESOURCE_PREFIX}`, so write the literal index name — use your actual prefix, e.g. `foundry-workshop-destinations`.
+- `.env` does **not** expand `${WORKSHOP_RESOURCE_PREFIX}`, so write the literal index name with your actual prefix, e.g. `foundry-workshop-destinations`. On a shared Search service, the prefix is what keeps your index apart from everyone else's, so both scripts stop before touching Search unless the name is exactly `<your-prefix>-destinations`.
 
-Then run the script — with `python`:
-
-<!-- terminal -->
-```bash
-python travel_indexer/provision_index.py
-```
-
-…or with `uv` (uses your `.venv` without activating it):
+Then run the script from the repo root — with `uv` (uses your `.venv` without activating it):
 
 <!-- terminal -->
 ```bash
 uv run python travel_indexer/provision_index.py
 ```
 
-You should see `Done. TravelBuddy's destination index is ready.`
+…or with `python` in your activated virtual environment:
 
-> The script loads `.env` with `override=True`, so the value in `.env` wins even if you previously ran `export AZURE_AI_SEARCH_ENDPOINT=...` in this shell — just correct `.env` and rerun the script.
+<!-- terminal -->
+```bash
+python travel_indexer/provision_index.py
+```
 
-### 3. Add retrieval to `main.py`
+The first run prints:
 
-Keep everything from Step 4 — the imports, `tools.py` functions, the `FoundryToolbox`, and the `tools` list. Make three changes: add one import, build the search context provider and pass it to the `Agent` via `context_providers`, and append two sentences to the instructions so the model prefers the index for destination facts (the rest of the Step 4 prompt stays verbatim):
+```text
+Creating index 'foundry-workshop-destinations'...
+Uploading 10 destination document(s)...
+Done. TravelBuddy's destination index is ready.
+```
+
+A rerun first prints `Removing knowledge base '…-travel-kb' and knowledge source '…-destinations-ks' if present; rerun provision_kb.py afterwards.` and `Deleting existing index '…'...` before recreating it.
+
+> The scripts load `.env` with `override=True`, so the value in `.env` wins even if you previously ran `export AZURE_AI_SEARCH_ENDPOINT=...` in this shell — just correct `.env` and rerun the script.
+
+### 3. Create your knowledge base
+
+Open `travel_indexer/provision_kb.py`. It is short, and every line is a Foundry IQ concept:
+
+- **`build_knowledge_source()`** creates a **search index knowledge source** named `<your-prefix>-destinations-ks`. It is a pointer to your index — no data is copied — that names the semantic configuration to rank with and the fields to return with each result (`id`, `sourceName`).
+- **`build_knowledge_base()`** creates the **knowledge base** `<your-prefix>-travel-kb` over that knowledge source, with **minimal** retrieval reasoning effort and **extractive** output. That's the model-free setup from the [Concept](#concept-5-min-read): the knowledge base searches and ranks your passages but doesn't plan queries or write answers with a model — TravelBuddy does both.
+- Both calls are `create_or_update_*`, so rerunning is safe.
+- At the end it prints the knowledge base's **MCP endpoint** — the URL your toolbox will call — as a ready-to-paste `KNOWLEDGE_BASE_MCP_ENDPOINT=` line. The `api-version` is pinned to `2026-10-01`; keep it exactly as printed.
+
+Run it from the repo root:
+
+<!-- terminal -->
+```bash
+uv run python travel_indexer/provision_kb.py
+```
+
+…or `python travel_indexer/provision_kb.py`. You should see:
+
+```text
+Creating or updating knowledge source 'foundry-workshop-destinations-ks'...
+Creating or updating knowledge base 'foundry-workshop-travel-kb'...
+Done. TravelBuddy's knowledge base is ready.
+Add this line to .env (the next step reads it from there):
+KNOWLEDGE_BASE_MCP_ENDPOINT=https://<search-name>.search.windows.net/knowledgebases/foundry-workshop-travel-kb/mcp?api-version=2026-10-01
+```
+
+**Copy the last line into `.env`**, replacing the empty `KNOWLEDGE_BASE_MCP_ENDPOINT=` — the next step reads it from there. You can also see your index, knowledge source, and knowledge base in the Azure portal under your Search service.
+
+### 4. Add the knowledge base to your toolbox
+
+Your toolbox already exists from Step 4, and its versions are **immutable**: you don't edit version 1, you create **version 2** with one more tool. That keeps the Step 4 version untouched as your rollback. (Re-running `azd ai toolbox create` from an edited `toolbox.yaml` doesn't work here — the toolbox already exists.) Two commands do it:
+
+1. **`azd ai connection create`** adds a **project connection** that stores *where* the knowledge base is (`--target`) and *how* to authenticate (`--auth-type agentic-identity` for the token audience `https://search.azure.com`). It holds no secret — the token is issued at call time for the calling agent's identity.
+2. **`azd ai toolbox connection add`** creates a new toolbox version from the latest one plus that connection. The toolbox then lists the knowledge base's MCP tool next to web search, Code Interpreter, and flights.
+
+Run them **from the repo root** (like `azd ai toolbox create` in Step 4, they need the current azd environment). They load `.env` first and take the knowledge base endpoint from `KNOWLEDGE_BASE_MCP_ENDPOINT`, so make sure you added the line `provision_kb.py` printed:
+
+<!-- terminal -->
+```bash
+# bash / zsh — run from the repo root
+set -a; source .env; set +a
+
+azd ai connection create "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp" \
+  --kind remote-tool \
+  --target "$KNOWLEDGE_BASE_MCP_ENDPOINT" \
+  --auth-type agentic-identity \
+  --audience https://search.azure.com \
+  --metadata "ApiType=Azure"
+
+azd ai toolbox connection add "${WORKSHOP_RESOURCE_PREFIX}-travel-toolbox" \
+  "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp"
+```
+
+<!-- terminal -->
+```powershell
+# PowerShell — run from the repo root
+Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
+  $name, $value = $_ -split '=', 2
+  Set-Item "Env:$($name.Trim())" $value.Trim().Trim('"').Trim("'")
+}
+
+azd ai connection create "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-kb-mcp" `
+  --kind remote-tool `
+  --target $env:KNOWLEDGE_BASE_MCP_ENDPOINT `
+  --auth-type agentic-identity `
+  --audience https://search.azure.com `
+  --metadata "ApiType=Azure"
+
+azd ai toolbox connection add "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-toolbox" `
+  "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-kb-mcp"
+```
+
+The first command prints `Connection "<your-prefix>-travel-kb-mcp" created in project "<project>".` The second prints the new version and its endpoint:
+
+```text
+Created toolbox <your-prefix>-travel-toolbox version 2.
+Connections: <your-prefix>-travel-kb-mcp
+Endpoint: https://<account>.services.ai.azure.com/api/projects/<project>/toolboxes/<your-prefix>-travel-toolbox/versions/2/mcp?api-version=v1
+The default version is unchanged; run `azd ai toolbox publish "<your-prefix>-travel-toolbox" "2"` to promote.
+```
+
+**Copy that `Endpoint:` into `.env` as `TOOLBOX_ENDPOINT_V2`** — the deployed agent switches to it in [Run and deploy](#run-and-deploy-travelbuddy). Leave `TOOLBOX_ENDPOINT` alone: it stays on the Step 4 version, which local runs use (see [Run it locally](#run-it-locally-optional)). Lost it? `azd ai toolbox versions list "<your-prefix>-travel-toolbox"` lists the versions, and `azd ai toolbox show "<your-prefix>-travel-toolbox" --version 2 --output json` shows one with its endpoint.
+
+> **Not version 2?** Every `connection add` creates a new version, so your number is higher if the toolbox already had more than the Step 4 version (for example, you ran this step twice). Use the number your command printed wherever this page says `2` — `TOOLBOX_ENDPOINT_V2` is only a key name and holds whichever version you got.
+
+At runtime the new tool appears as `<your-prefix>-travel-kb-mcp___knowledge_base_retrieve` — the connection name, then the knowledge base's one tool. It takes `queries`, a list of one to four search strings, so the agent can look up two destinations in one call.
+
+#### Does the knowledge base tool require approval?
+
+No — and it's worth knowing why. In Step 4 each tool in `toolbox.yaml` says `require_approval: "never"` explicitly ([Step 4](.workshop/docs/steps/04-toolbox.md)). `azd ai toolbox connection add` writes **no** `require_approval` for the knowledge base tool, and `FoundryToolbox` in `main.py` maps each tool's setting to an Agent Framework approval mode:
+
+| `require_approval` on the toolbox tool | What TravelBuddy does |
+|---|---|
+| missing (the knowledge base tool) | Calls it automatically, like `"never"` |
+| `"never"` (the Step 4 tools) | Calls it automatically |
+| `"always"` | Stops before the call and returns an **approval request** that your client must approve before the tool runs |
+| any other value | Fails when it loads the toolbox |
+
+Check it yourself — the Step 4 tools show `"require_approval": "never"`, and the knowledge base tool shows no `require_approval` at all:
+
+<!-- terminal -->
+```bash
+azd ai toolbox show "${WORKSHOP_RESOURCE_PREFIX}-travel-toolbox" --version 2 --output json
+```
+
+Automatic calls fit a **read-only** lookup into non-sensitive data, made with a read-only role. If you ever add a tool that changes something (books, pays, deletes), set it to `"always"` — and then your client needs an approval loop, which `azd ai agent invoke` and this workshop don't build. See [Tool approval](https://learn.microsoft.com/agent-framework/agents/tools/tool-approval) in the Agent Framework docs.
+
+### 5. Teach TravelBuddy when and how to retrieve in `travel_assistant/main.py`
+
+`FoundryToolbox(credential)` already loads **every** tool in the toolbox version `TOOLBOX_ENDPOINT` points at, so the code needs no new import, client, or context provider. What it needs is **rules**: when to call the knowledge base, what to search for, and what to do with the results. Append them to the end of the `instructions` string, right after the Step 4 sentence about `itinerary.csv`:
 
 ```python
-# travel_assistant/main.py (delta from Step 4)
-from agent_framework.azure import AzureAISearchContextProvider  # NEW
-
-# ... existing imports, credential, client, tools, and toolbox from Step 4 stay ...
-
-# RAG: search the destinations index before each turn and inject the top matches
-# into context on every turn.
-search_endpoint = os.environ["AZURE_AI_SEARCH_ENDPOINT"]       # NEW
-search_index_name = os.environ["AZURE_AI_SEARCH_INDEX_NAME"]   # NEW
-context_providers = [                                          # NEW
-    AzureAISearchContextProvider(
-        source_id="travelbuddy_destinations",
-        endpoint=search_endpoint,
-        index_name=search_index_name,
-        credential=credential,
-        mode="semantic",
-        top_k=3,
-    )
-]
-
-agent = Agent(
-    client=client,
-    name="travel-buddy",
-    instructions=(
-        # ... all of the Step 4 instruction sentences stay verbatim ...
-        "uploaded itinerary.csv (budget totals, currency conversion, charts). "
-        "Use the grounded destination context when relevant; if the destinations "  # NEW
-        "index does not contain enough detail, say what is missing."                 # NEW
-    ),
-    tools=tools,                        # unchanged: 3 functions + toolbox
-    context_providers=context_providers,  # NEW — RAG grounding on every turn
-    default_options={"store": False},
-)
+# travel_assistant/main.py — inside Agent(...)
+        instructions=(
+            # ... the Step 4 instructions stay as they are, ending with:
+            "uploaded itinerary.csv (budget totals, currency conversion, charts). "
+            # Foundry IQ retrieval rules: explicit, fresh, standalone, cited.
+            "For destination facts (summaries, highlights, and local tips), "
+            "call the knowledge base tool whose name ends in knowledge_base_retrieve. "
+            "Write each query as a standalone request for the current question: "
+            "resolve follow-ups such as 'And Reykjavik?' into 'Reykjavik winter "
+            "highlights', keep constraints that still apply, drop those that no "
+            "longer do, and ask which destination is meant when it is unclear. "
+            "Call the tool again whenever the destination or constraints change; "
+            "never reuse knowledge base results from an earlier turn for a "
+            "different destination. "
+            "Cite the title of every result you use, for example "
+            "(Source: TravelBuddy destinations: Tokyo). "
+            "If the results are empty or off-topic, retry once with a refined query, "
+            "then say the knowledge base does not cover it instead of guessing. "
+            "If the tool fails, say the knowledge base is unavailable, and label any "
+            "web search results as web results, not knowledge base facts. "
+            "Do not use the knowledge base for weather, local time, currency, or flights."
+        ),
 ```
 
-`context_providers` is the only structural change; the two extra instruction sentences are a prompt tweak. `AzureAISearchContextProvider` runs the search, formats the top 3 records, and prepends them to context every turn — no tool call required. RAG is a required capability here: reading `AZURE_AI_SEARCH_ENDPOINT` and `AZURE_AI_SEARCH_INDEX_NAME` with `os.environ["..."]` (like the project endpoint and model in earlier steps) fails fast with a clear `KeyError` if either is missing, so you never run against a half-configured index.
+Each rule targets one multi-turn failure from the [Concept](#concept-5-min-read):
 
-### 4. Update the agent's metadata and `env` in `azure.yaml`
+- **Standalone queries** — the agent rewrites `And Reykjavik?` into a complete search, keeping "winter" if it still applies and dropping "Tokyo". That is the query rewriting the context provider above does not do.
+- **Fresh retrieval** — a new destination means a new tool call; earlier results in the session are not evidence for it.
+- **Citations** — every fact names the title it came from, so you (and the traveler) can check it.
+- **Honest failure** — empty results get one refined retry, then a plain "not covered"; a failing tool is reported as such, and web results are labelled as web results.
+- **Scope** — the knowledge base is for destination facts only; the Step 2 tools and the toolbox keep their jobs.
 
-These edits add no Azure resource — the Search index was created out-of-band by `provision_index.py`, so there is nothing for azd to provision. What you're editing on the `travel-buddy` service in the repo-root `azure.yaml` is the agent's descriptive metadata (a RAG-aware `description` and a `RAG` tag) plus **only** the two new runtime environment variables. Leave `TOOLBOX_ENDPOINT` and everything from earlier steps in place:
+Keep `default_options={"store": False}` and everything else from Step 4 as it is.
+
+### 6. Update `azure.yaml`
+
+The agent still reaches every toolbox tool through the **one** `TOOLBOX_ENDPOINT` it already has, and it never calls Search itself, so `azure.yaml` needs **no new `env` entry** — the `AZURE_AI_SEARCH_*` and `KNOWLEDGE_BASE_MCP_ENDPOINT` values stay in `.env` for the scripts and the connection command. Two things change. First, declare the minimum versions of the two `azd` extensions this step relies on, next to the ones already under `requiredVersions` at the top of the file:
 
 ```yaml
-# azure.yaml — under services: travel-buddy:
-    description: TravelBuddy with function tools, a Foundry Toolbox, and RAG grounding over a destinations index in Azure AI Search.
-    metadata:
-      tags:
-        - Agent Framework
-        - AI Agent Hosting
-        - Azure AI AgentServer
-        - Responses Protocol
-        - Travel Assistant
-        - Function Tools
-        - MCP Tools
-        - Toolbox Tools
-        - RAG                    # <-- added
-    # ... protocols unchanged ...
-    env:
-      PYTHONNOUSERSITE: "1"
-      AZURE_AI_PROJECT_ENDPOINT: ${FOUNDRY_PROJECT_ENDPOINT}
-      AZURE_AI_MODEL_DEPLOYMENT_NAME: ${AZURE_AI_MODEL_DEPLOYMENT_NAME}
-      WORKSHOP_RESOURCE_PREFIX: ${WORKSHOP_RESOURCE_PREFIX}
-      TOOLBOX_ENDPOINT: ${TOOLBOX_ENDPOINT}
-      AZURE_AI_SEARCH_ENDPOINT: ${AZURE_AI_SEARCH_ENDPOINT}       # <-- added
-      AZURE_AI_SEARCH_INDEX_NAME: ${AZURE_AI_SEARCH_INDEX_NAME}   # <-- added
+requiredVersions:
+  azd: ">=1.37.0"
+  extensions:
+    azure.ai.agents: ">=1.0.0-beta.20"
+    azure.ai.connections: ">=1.0.1"   # new: azd ai connection
+    azure.ai.projects: ">=1.0.0-beta.14"
+    azure.ai.toolboxes: ">=1.1.0"     # new: azd ai toolbox connection add
 ```
 
-The context provider is wired in code via `context_providers=[...]` in `main.py` — `azure.yaml` describes how the agent is hosted, not what it can do. Leave the rest of the file (`name`, `container`, …) exactly as it was in Step 4.
+`azd` checks these on `azd deploy`, `azd up`, and `azd provision` — not when you run an `azd ai ...` command — which is why the [Prerequisites](#prerequisites) ask you to check the versions yourself first.
+
+Second, update the service's description and tags, so the deployed agent describes what it now does:
+
+```yaml
+    description: TravelBuddy with function tools, a Foundry Toolbox, and a Foundry IQ knowledge base over a destinations index in Azure AI Search, reached through the toolbox.
+    metadata:
+      tags:
+        # ... the Step 4 tags stay, then add:
+        - RAG
+        - Foundry IQ
+```
+
+Leave the rest of the file (`name`, `env`, `container`, …) exactly as it was in Step 4.
 
 ## Run and deploy TravelBuddy
 
-**Your code changes need no extra setup.** `azd` packages `travel_assistant/` straight from your working tree on every `azd ai agent run` and `azd deploy`, so your `main.py` context-provider addition is picked up automatically. (`travel_indexer/` is never packaged — it's out-of-band tooling.)
+**No `azd provision`** — the Search service is participant-provided, and the index, knowledge base, connection, and toolbox version were all created out-of-band above. The only new deployment setting is the **new toolbox version** in the azd env. Run every command from the **repo root**.
 
-**Do you need `azd provision`? No.** You added no new azd-managed Azure resource — the Azure AI Search index was created out-of-band by `provision_index.py`, and `azure.yaml` gained only `env` entries. The infrastructure from earlier steps is unchanged. Run every command from the **repo root**.
-
-1. **Add the new values to the azd env.** azd keeps its **own** environment store (`.azure/<env-name>/.env`), separate from the repo `.env`. The Foundry values are already in the azd env from earlier steps, so you only need to set the **two new** Search variables. Load your `.env` into the shell first (the repo `.env` isn't auto-loaded), then pass the values through:
+1. **Point the deployed agent at the new toolbox version.** azd keeps its own environment store (`.azure/<env-name>/.env`), separate from the repo `.env`, and `azure.yaml` resolves `TOOLBOX_ENDPOINT` from it. Copy the `TOOLBOX_ENDPOINT_V2` you saved in step 4 into the **azd env** as `TOOLBOX_ENDPOINT`:
 
    <!-- terminal -->
    ```bash
-   # bash / zsh
+   # bash / zsh — run from the repo root
    set -a; source .env; set +a
-   azd env set AZURE_AI_SEARCH_ENDPOINT "$AZURE_AI_SEARCH_ENDPOINT"
-   azd env set AZURE_AI_SEARCH_INDEX_NAME "$AZURE_AI_SEARCH_INDEX_NAME"
+   : "${TOOLBOX_ENDPOINT_V2:?Copy the endpoint printed by azd ai toolbox connection add into .env first}"
+   azd env set TOOLBOX_ENDPOINT "$TOOLBOX_ENDPOINT_V2"
    ```
 
    <!-- terminal -->
    ```powershell
-   # PowerShell
+   # PowerShell — run from the repo root
    Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
      $name, $value = $_ -split '=', 2
-     Set-Item "Env:$($name.Trim())" $value.Trim()
+     Set-Item "Env:$($name.Trim())" $value.Trim().Trim('"').Trim("'")
    }
-   azd env set AZURE_AI_SEARCH_ENDPOINT "$env:AZURE_AI_SEARCH_ENDPOINT"
-   azd env set AZURE_AI_SEARCH_INDEX_NAME "$env:AZURE_AI_SEARCH_INDEX_NAME"
+   if ([string]::IsNullOrWhiteSpace($env:TOOLBOX_ENDPOINT_V2)) {
+     throw "Copy the endpoint printed by azd ai toolbox connection add into .env first."
+   }
+   azd env set TOOLBOX_ENDPOINT $env:TOOLBOX_ENDPOINT_V2
    ```
 
-2. **Run TravelBuddy locally** in the hosted Responses runtime:
+   > **Why a separate key, and not `TOOLBOX_ENDPOINT` in `.env`?** `main.py` calls `load_dotenv(override=True)`, so on your machine the repo `.env` wins over the azd env — even under `azd ai agent run`. `.env` keeps the **Step 4 version** so local runs keep working: a local run signs in as **you**, and an agentic-identity connection [intentionally rejects a user token](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/tool-authentication#configure-a-connection-for-each-authentication-type). That one rejection fails the toolbox's **whole** tool list — web search, Code Interpreter, and flights included — not just the knowledge base tool. The deployed agent runs as its own identity, so the knowledge base is tested there. To try retrieval on your machine too, see [Run it locally](#run-it-locally-optional).
 
-   <!-- terminal -->
-   ```bash
-   azd ai agent run
-   ```
+2. **(Optional) Check locally that nothing else broke.** Run `azd ai agent run`, then from a second terminal `azd ai agent invoke --local "Convert 180 EUR to USD."`. TravelBuddy still has its function tools and the Step 4 toolbox. Don't judge retrieval here: version 1 has no knowledge base tool, so destination answers can't be grounded locally unless you set up [Run it locally](#run-it-locally-optional). Stop the local server when you're done.
 
-   `azd` reads the `travel-buddy` service in `azure.yaml`, resolves its `env` from your azd environment, and starts the server on `http://localhost:8088` — now with your Step 4 function tools and toolbox **and** the Azure AI Search context provider grounding every turn. Leave this terminal running.
-
-3. **Invoke the local agent from a second terminal.** Open a **new** terminal (also at the repo root) and ask a question that hits the destinations index:
-
-   <!-- terminal -->
-   ```bash
-   azd ai agent invoke --local "What does our index say about Reykjavik in winter?"
-   ```
-
-   Expected: TravelBuddy answers from your indexed destination record rather than relying on the model's general knowledge.
-
-   Prefer a UI? With the local agent still running, open the **Agent Inspector** from the Foundry Toolkit (Command Palette → **Foundry Toolkit: Open Agent Inspector**). It connects to `http://localhost:8088` and shows the retrieved context injected before each response.
-
-4. **Deploy to Foundry**:
+3. **Deploy to Foundry**:
 
    <!-- terminal -->
    ```bash
    azd deploy
    ```
 
-   `azd` uploads `travel_assistant/` as source — now including the RAG context provider — and Foundry installs dependencies from `requirements.txt` using `remote_build` before rolling out a new hosted agent version with the two Search env vars from `azure.yaml`. No container registry or `azd provision` is needed.
+   `azd` uploads `travel_assistant/` as source — now with the retrieval rules — and Foundry installs dependencies from `requirements.txt` using `remote_build` before rolling out a new hosted agent version with `TOOLBOX_ENDPOINT` set to toolbox version 2. No container registry or `azd provision` is needed.
 
-5. **Grant the deployed agent's instance identity read access to the index.** Locally the agent queried Search as *you*. Deployed, its `AzureAISearchContextProvider` calls Search with `DefaultAzureCredential`, which resolves the container's runtime identity — the agent's **instance identity** (a per-agent Microsoft Entra service principal). That principal has no Search role by default, so grant it the least-privilege **`Search Index Data Reader`** — and nothing broader.
-
-   First retrieve the instance identity's principal ID from the **agent** (not a version), then assign the role. `$SCOPE` is the **same Search-service scope from [Prerequisites](#prerequisites)**.
+4. **Grant the agent's instance identity read access to Search.** The knowledge base connection calls Search as the agent's **instance identity** (a per-agent Microsoft Entra service principal). It has no Search role by default, so grant it the least-privilege **`Search Index Data Reader`** — and nothing broader. Retrieve the principal ID from the **agent** (not a version), then assign the role. `SCOPE` is the same Search-service scope as in [Prerequisites](#prerequisites), and the assignment needs the same right to assign roles — if you don't have it, give your facilitator the principal ID from command 1.
 
    <!-- terminal -->
    ```bash
-   # AGENT_NAME is your deployed agent; AZURE_AI_PROJECT_ENDPOINT is already in your .env from earlier steps.
+   # bash / zsh — AZURE_AI_PROJECT_ENDPOINT is already in your .env from earlier steps.
+   set -a; source .env; set +a
    AGENT_NAME="${WORKSHOP_RESOURCE_PREFIX}-travel-buddy"
 
    # 1. Resolve the agent's instance identity principal ID.
@@ -355,7 +481,11 @@ The context provider is wired in code via `context_providers=[...]` in `main.py`
    <!-- terminal -->
    ```powershell
    # PowerShell — AZURE_AI_PROJECT_ENDPOINT is already in your .env from earlier steps.
-   $AGENT_NAME = "${env:WORKSHOP_RESOURCE_PREFIX}-travel-buddy"   # your deployed agent's name
+   Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
+     $name, $value = $_ -split '=', 2
+     Set-Item "Env:$($name.Trim())" $value.Trim().Trim('"').Trim("'")
+   }
+   $AGENT_NAME = "${env:WORKSHOP_RESOURCE_PREFIX}-travel-buddy"
 
    # 1. Resolve the agent's instance identity principal ID.
    $AGENT_IDENTITY = az rest --method GET `
@@ -372,349 +502,196 @@ The context provider is wired in code via `context_providers=[...]` in `main.py`
      --scope $SCOPE
    ```
 
-   RBAC changes take a minute or two to propagate; retry the Playground afterward.
+   RBAC changes take a minute or two to propagate; retry afterward if the first call is refused.
 
-   > **Do you re-grant this on every redeploy? No.** The instance identity belongs to the **agent**, not to an agent *version*. `azd deploy` just publishes a new version of the same agent, so the identity — and this role assignment — **carry over** untouched (agent identities persist for the life of the agent). You only need to repeat the grant if you **delete and recreate** the agent (a new agent gets a new instance identity) or **publish** it to an agent application, which creates a *distinct* identity that prior role assignments don't transfer to — reassign to its new principal ID then. See [Retrieve the agent identity for role assignments](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-agent#retrieve-the-agent-identity-for-role-assignments) and [Agent identity concepts](https://learn.microsoft.com/azure/foundry/agents/concepts/agent-identity).
+   > **Do you re-grant this on every redeploy? No.** The instance identity belongs to the **agent**, not to an agent *version*. `azd deploy` publishes a new version of the same agent, so the identity — and this role assignment — **carry over**. Repeat the grant only if you **delete and recreate** the agent (a new agent gets a new instance identity) or **publish** it to an agent application, which creates a *distinct* identity that prior role assignments don't transfer to. See [Retrieve the agent identity for role assignments](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-agent#retrieve-the-agent-identity-for-role-assignments) and [hosted agent permissions](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agent-permissions).
    >
-   > **Why the agent identity and not the project managed identity?** Your hosted agent's code reaching a downstream resource like Azure AI Search authenticates as the **agent instance identity** — Microsoft's permissions reference notes data-plane roles for Storage/Search/Key Vault go to *"the calling identity or the agent identity"* ([hosted agent permissions](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agent-permissions)). Granting per-agent also gives you real least-privilege isolation. (The exception is **Foundry Agent Service's managed Foundry IQ integration**, where Foundry — not your code — performs the retrieval and uses the project MI; calling Search from your own code always uses the agent identity, whatever the provider mode. See *Where this goes next*.)
+   > **Why the agent identity and not the project managed identity?** The connection's auth type is **agentic identity**, so the token the toolbox sends to Search is issued for the agent that made the call. Granting per agent gives real least-privilege isolation: another agent in the same project gets nothing from your grant.
 
-6. **Invoke the deployed agent**:
+5. **Test a two-turn conversation on the deployed agent.** `azd ai agent invoke` keeps a session per agent, so two invokes in a row are two turns of **one** conversation. Start clean with `--new-session`, then follow up:
 
    <!-- terminal -->
    ```bash
-   azd ai agent invoke "What does our index say about Reykjavik in winter?"
+   azd ai agent invoke --new-session "What does our destinations knowledge base say about winter in Tokyo?"
+   azd ai agent invoke "And Reykjavik?"
    ```
 
-   Prefer a UI? Open the **Hosted Agent Playground** from the Foundry Toolkit (**Developer Tools** → **Build** → **Hosted Agent Playground**), pick your deployed agent and version, and watch the grounded answers in the session details.
+   Expected: the first answer cites `TravelBuddy destinations: Tokyo` (and says if the record has nothing winter-specific); the second cites `TravelBuddy destinations: Reykjavik` — winter lights, geothermal pools, windproof layers — and nothing about Tokyo.
+
+   Prefer a UI? Open the **Hosted Agent Playground** from the Foundry Toolkit (**Developer Tools** → **Build** → **Hosted Agent Playground**), pick your deployed agent and version, and use **New Session** to start each scenario clean.
+
+6. **Read the trace.** If you connected Application Insights in [Step 2](.workshop/docs/steps/02-tools.md#optional-observe-travelbuddys-tool-calls-with-application-insights), open your agent in the Foundry portal and go to **Traces**. Each turn is an `invoke_agent` span with `chat` and `execute_tool` children. Open the knowledge base `execute_tool` span of the **second** turn: its arguments are the query TravelBuddy wrote (expect something like `Reykjavik winter highlights` — Reykjavik only, no Tokyo), and its result lists the passages with their titles. That's the whole observability story — query, tool call, results, and sources — with no logging code of your own.
+
+7. **Make version 2 the toolbox default** once the deployed test passes:
+
+   <!-- terminal -->
+   ```bash
+   azd ai toolbox publish "${WORKSHOP_RESOURCE_PREFIX}-travel-toolbox" 2
+   ```
+
+   Your agent doesn't depend on this — `TOOLBOX_ENDPOINT` names version 2 explicitly — but the default version is what the toolbox presents to anyone who doesn't pin one, so promote a version only after it works.
+
+> **Rolling back** is one command plus a redeploy: `azd env set TOOLBOX_ENDPOINT "<your Step 4 version 1 endpoint>"`, then `azd deploy`. Version 1 was never modified.
+
+### Run it locally (optional)
+
+`azd ai agent run` reads `TOOLBOX_ENDPOINT` from `.env`, which still holds your Step 4 version 1. So locally TravelBuddy keeps its function tools, web search, Code Interpreter, and flights — but has **no knowledge base tool**. That's by design: the knowledge base connection uses the deployed agent's own identity, which doesn't exist on your machine (see the note under step 1).
+
+To test retrieval on your machine anyway, give a **separate, local-only** toolbox a second knowledge base connection that uses **your** sign-in instead (`--auth-type user-entra-token`). The deployed agent and its toolbox are untouched. Run it from the repo root:
+
+If you already created the local toolbox in an earlier attempt, delete that local toolbox first with `azd ai toolbox delete "${WORKSHOP_RESOURCE_PREFIX}-local-toolbox" --force` (or its PowerShell equivalent below). The connection command uses `--force` so it can update the existing local connection.
+
+<!-- terminal -->
+```bash
+# bash / zsh — run from the repo root
+set -a; source .env; set +a
+
+azd ai connection create "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp-local" \
+  --kind remote-tool \
+  --target "$KNOWLEDGE_BASE_MCP_ENDPOINT" \
+  --auth-type user-entra-token \
+  --audience https://search.azure.com \
+  --metadata "ApiType=Azure" \
+  --force
+
+azd ai toolbox create "${WORKSHOP_RESOURCE_PREFIX}-local-toolbox" \
+  --from-file travel_toolbox/toolbox.yaml
+
+azd ai toolbox connection add "${WORKSHOP_RESOURCE_PREFIX}-local-toolbox" \
+  "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp-local"
+```
+
+<!-- terminal -->
+```powershell
+# PowerShell — run from the repo root
+Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
+  $name, $value = $_ -split '=', 2
+  Set-Item "Env:$($name.Trim())" $value.Trim().Trim('"').Trim("'")
+}
+
+azd ai connection create "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-kb-mcp-local" `
+  --kind remote-tool `
+  --target $env:KNOWLEDGE_BASE_MCP_ENDPOINT `
+  --auth-type user-entra-token `
+  --audience https://search.azure.com `
+  --metadata "ApiType=Azure" `
+  --force
+
+azd ai toolbox create "$($env:WORKSHOP_RESOURCE_PREFIX)-local-toolbox" `
+  --from-file travel_toolbox/toolbox.yaml
+
+azd ai toolbox connection add "$($env:WORKSHOP_RESOURCE_PREFIX)-local-toolbox" `
+  "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-kb-mcp-local"
+```
+
+The last command prints version 2 of the local toolbox and its `Endpoint:`. Then:
+
+1. In `.env`, **note your current `TOOLBOX_ENDPOINT`** (the Step 4 version 1), then replace it with that local `Endpoint:`.
+2. If you previously created the knowledge source before correcting the index name in `.env`, run `uv run python travel_indexer/provision_kb.py` from the repo root now. It updates the knowledge source and knowledge base to match the configured index.
+3. Run `azd ai agent run`, and from a second terminal `azd ai agent invoke --local "What does our destinations knowledge base say about Lisbon?"`. Expect a knowledge base tool call and, when the index contains the sample document, an answer citing `TravelBuddy destinations: Lisbon`. Retrieval uses **your** Entra identity. Step 5 requires `Search Index Data Contributor` for uploading documents; that role includes document read, but this local retrieval recipe has not been verified with only that role.
+4. Before leaving this section or moving to Step 6, **restore the exact Step 4 endpoint in `.env`** and confirm `TOOLBOX_ENDPOINT` no longer points at the local toolbox. Then delete the local objects:
+
+   <!-- terminal -->
+   ```bash
+   azd ai toolbox delete "${WORKSHOP_RESOURCE_PREFIX}-local-toolbox" --force
+   azd ai connection delete "${WORKSHOP_RESOURCE_PREFIX}-travel-kb-mcp-local" --force
+   ```
+
+   <!-- terminal -->
+   ```powershell
+   azd ai toolbox delete "$($env:WORKSHOP_RESOURCE_PREFIX)-local-toolbox" --force
+   azd ai connection delete "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-kb-mcp-local" --force
+   ```
+
+Never point the **deployed** agent at the local toolbox: its connection signs in as the caller, not as the agent. If the OctoTrip flights server refuses calls (`403`), the local toolbox's whole tool list fails too — see [Step 4's troubleshooting](.workshop/docs/steps/04-toolbox.md#octotrip-refuses-calls-and-every-toolbox-tool-fails).
 
 ## Try it
 
-Each prompt below names **one** destination on purpose — see the note after the list.
+Run each scenario on the **deployed** agent and start each one with `--new-session` (or **New Session** in the Playground), so earlier answers can't leak into it. Follow-ups stay in the same session on purpose — they are the multi-turn tests.
 
-- `What does our destinations index say about Reykjavik in winter?` — a single-destination lookup; Reykjavik lands at the top of the retrieval window, so the answer comes from the indexed record.
-- `What is TravelBuddy's internal concierge desk code for Lisbon?` — should return `LIS-CANARY-4718`. This is the **signal that retrieval ran**: the code is a canary token that exists in your index and nowhere the model would ordinarily have seen. (To watch the agent lose it, comment out `context_providers=context_providers` in `main.py`, restart, and ask again in a **New Session** — the same session would replay the earlier answer containing the code, letting the model repeat it without retrieving anything. Unsetting `AZURE_AI_SEARCH_ENDPOINT` won't work either: the running process already read it, and a restart without it fails fast with `KeyError`.)
-- `Plan a spring day in Lisbon from our index, then find flights from Seattle (SEA) to Lisbon (LIS).` — grounds on the Lisbon record **and** calls the toolbox flights MCP.
-- `Convert the average hotel price of €180/night to USD.` — proves the Step 2 currency tool still works alongside RAG.
-
-> Retrieval injects only the **top 3** matching records each turn (`top_k=3` in the context provider). Keep a grounding prompt focused on **one** destination: a query that names several cities (for example "compare Lisbon *and* Reykjavik") competes for those three slots, so one city can fall outside the window and the agent will honestly say it has no context for it. Raise `top_k` if you want multi-destination comparisons to ground reliably.
-
-> **Note — grounding several destinations, or a new one mid-conversation (four options).** The `top_k=3` window is shared, and in semantic mode the provider builds its search query from **every user + assistant message replayed so far**, not just the latest question:
->
-> ```python
-> # AzureAISearchContextProvider.before_run (agent-framework)
-> filtered_messages = [m for m in context.input_messages
->                      if m.text.strip() and m.role in ["user", "assistant"]]
-> if self.mode == "semantic":
->     query = "\n".join(msg.text for msg in filtered_messages)   # the whole history
-> ```
->
-> Turn on the optional debug provider below and the whole mechanism is visible in one session. Ask `What can I do in Tokyo from the index?`, then follow up with `And about Paris?`:
->
-> ```text
-> [RAG] query='What can I do in Tokyo from the index?'
-> [RAG] hits=['[Source: marrakech] ...', '[Source: tokyo] ...', '[Source: vancouver] ...']
->
-> [RAG] query='What can I do in Tokyo from the index?\nFrom the Tokyo index, you can
->              focus on:\n- Quiet gardens\n- Neon crossings\n- Tiny restaurants\n ...
->              \nAnd about Paris?'
-> [RAG] hits=['[Source: tokyo] ...', '[Source: marrakech] ...', '[Source: vancouver] ...']
-> ```
->
-> Seen side by side in the Playground, the chat on the left looks unremarkable while the logs on the right show what retrieval actually did:
->
-> ![Foundry Toolkit Hosted Agent Playground showing a two-turn TravelBuddy session — a Tokyo question answered from the index, then a Paris follow-up the agent says it has no entry for — beside the Session Details Logs pane, where the debug provider prints the RAG query and hits for each turn: the first query is just the question, while the second contains that question, the agent's entire Tokyo answer, and the new Paris one](.workshop/docs/assets/05-rag-query-accumulation.png)
->
-> Three things to read out of that trace. **The first query is exactly your question** — and even so, only one of the three records is about Tokyo: `marrakech` came back ranked above it. (The trace records the order, not the scores; to see *why*, re-run the query in **Search explorer** and compare `@search.score`. Azure AI Search defaults to `searchMode=any`, so ordinary shared words are enough to pull a record into the window.) **The second query is the first question plus the agent's entire answer plus the new one** — that `role in ["user", "assistant"]` filter feeds grounded answers back in, and since a grounded answer quotes the record it used, Tokyo is now rank 1 while the genuinely new topic contributes three words. **The window never widens**: `top_k` slots, an ever-growing query.
->
-> What this trace demonstrates is **query accumulation and a shift in ranking toward what you already discussed** — not, on its own, that an indexed city gets pushed out. (Paris here is genuinely absent: there is no Paris record in `destinations.json`, so this trace says nothing about how a *present* record would have fared.) What you can see is the query growing: by turn 2 it carries every term from Tokyo's answer, and a third turn about a new city adds only a sentence against all of that. Whether those extra terms actually displace a city that *is* indexed depends on the corpus — a rare exact name can still score well — so test it on yours rather than assuming.
->
-> One thing the request payload makes easy to misread: the retrieved block always appears at the **top**, ahead of the whole conversation, because the framework assembles `context messages + input messages` in that order. It looks like the search ran before your question was taken into account — it didn't. Your question *is* in the query; it is simply one contribution among everything said before it.
->
-> Before blaming the window, rule out the index: a missing document and a crowded-out one can produce indistinguishable answers, so confirm the city is actually retrievable — see the [Troubleshooting entry](#the-agent-says-it-has-no-entry-for-a-city-that-is-in-destinationsjson).
->
-> That's a property of hand-built single-query RAG, not a bug — and there is no config knob for it (`agentic_message_history_count` trims the history in *agentic* mode only; in semantic mode it is unused). Four ways to handle it, cheapest first:
->
-> 1. **Custom provider + code.** Subclass `AzureAISearchContextProvider` and, in `before_run`, narrow the query to the **current user turn** (or the last couple of user messages) before it searches. The query stops accumulating, so each turn grounds on the destination actually being asked about. Smallest change, no new Azure resources — this is the targeted fix. (Raising `top_k`, from the note above, is the blunt one-line version.)
-> 2. **Multi-agent routing needs explicit narrowing.** Splitting into the [Step 7 — Multi-agent](.workshop/docs/steps/07-multi-agent.md) group chat does **not** reliably shrink the query on its own. In Step 7's default manager-led group chat the manager only picks who speaks next — it doesn't hand that specialist a reformulated, single-topic sub-request. User messages are broadcast to every specialist and each specialist's reply is broadcast to the others, so a grounded specialist can still search over earlier destinations and other specialists' output. To make routing actually narrow retrieval, pair it with **option 1** (a per-turn provider on the specialist) or **option 4** (retrieval as a per-destination tool the specialist calls itself).
-> 3. **Agentic mode / Foundry IQ.** Switch the *same* provider to `mode="agentic"` against a Foundry IQ knowledge base: at `low`/`medium` reasoning effort an LLM decomposes a multi-destination question into focused sub-queries, retrieves each in parallel, reranks, and merges — purpose-built for exactly this. See [Where this goes next: Foundry IQ & agentic retrieval](#where-this-goes-next-foundry-iq--agentic-retrieval) below (🧪 experimental).
-> 4. **Retrieval as a tool (MCP in front of Search or a vector database).** Instead of always injecting context, expose search as an **MCP tool** the model calls on demand — it formulates its own per-destination query and can call it once per city. Most flexible; you own the extra server, and the model has to choose to call it. See [Retrieval as an MCP tool](#retrieval-as-an-mcp-tool) below (🧪 experimental).
-
-<details>
-<summary><strong>Optional: see what was actually retrieved (debug provider)</strong></summary>
-
-**View run info** won't tell you — a context provider shapes the *request*, so nothing about it appears in the model's output. Log it yourself with a throwaway subclass in `travel_assistant/main.py`:
-
-```python
-class _DebugSearchProvider(AzureAISearchContextProvider):
-    async def before_run(self, *, agent, session, context, state):
-        await super().before_run(agent=agent, session=session, context=context, state=state)
-        for message in context.get_messages(sources={self.source_id}):
-            print(f"[RAG] {message.text[:300]}", flush=True)
-```
-
-Use it in place of `AzureAISearchContextProvider` in the `context_providers` list, **keeping every keyword argument** — drop `credential=credential` and, with no API key configured either, the constructor raises `ValueError: Azure credential is required...` before the agent ever starts.
-
-To see the *query* as well as the results — which is what explains a surprising set of hits — override `_semantic_search` instead:
-
-```python
-class _DebugSearchProvider(AzureAISearchContextProvider):
-    async def _semantic_search(self, query):
-        print(f"[RAG] query={query!r}", flush=True)
-        hits = await super()._semantic_search(query)
-        print(f"[RAG] hits={[h.text[:60] for h in hits]}", flush=True)
-        return hits
-```
-
-Run `azd ai agent run`, ask two questions in a row, and watch the query grow in the terminal. `_semantic_search` is a **private** method — this is throwaway diagnostics that may break on a framework upgrade, not something to ship. Remove the subclass when you're done.
-
-</details>
+- **Follow-up rewriting** — `What does our destinations knowledge base say about winter in Tokyo?`, then `And Reykjavik?`. The second turn must retrieve again with a Reykjavik-only query and cite Reykjavik (see step 6 of Run and deploy for the trace).
+- **Canary, then a switch** — `What is TravelBuddy's internal concierge desk code for Lisbon?` should return `LIS-CANARY-4718` with `(Source: TravelBuddy destinations: Lisbon)` — the **signal that retrieval ran**. Then ask `What about Tokyo?` in the same session: TravelBuddy must retrieve for Tokyo and say the knowledge base has no concierge code for it. Reusing Lisbon's code here would be exactly the generation contamination this step removes.
+- **Not in the knowledge base** — `What does our destinations knowledge base say about Paris?`. There is no Paris record, so after at most one refined retry TravelBuddy should say the knowledge base doesn't cover Paris. If it offers web results instead, it must label them as web results.
+- **Two destinations in one question** — `Compare Lisbon and Reykjavik from our knowledge base.` The tool takes up to four queries, so expect one call with a query per city, and citations for both.
+- **Knowledge base plus flights** — `Plan a spring day in Lisbon from our knowledge base, then find flights from Seattle (SEA) to Lisbon (LIS).` Grounds on the Lisbon record **and** calls the flights MCP — two tools from the same toolbox.
+- **No retrieval needed** — `Convert the average hotel price of €180/night to USD.` Uses the Step 2 currency tool and, per the scope rule, **no** knowledge base call. Check the trace: no knowledge base `execute_tool` span.
 
 ## Troubleshooting
 
-### The agent says it has "no entry" for a city that *is* in `destinations.json`
+### The deployed agent says the knowledge base is unavailable, or the tool returns `Forbidden`
 
-Being in the JSON file is not the same as being **in the index**. If the agent insists it has no record for a city — especially on the *first* turn of a **New Session**, where nothing can be crowding it out — check the index itself before suspecting the retrieval window. In the Portal, open your Search service → **Indexes** → your index and confirm the **Documents** count matches your data file (`10` for the unchanged seed records), then use **Search explorer** to query the city name (for example `tokyo`) and check it comes back. If it doesn't, re-run `travel_indexer/provision_index.py` and query again.
+The agent's instance identity can't read Search. Check, in order:
 
-A telling symptom: the injected records are cities that have nothing to do with your question. That is *not* proof on its own — Azure AI Search defaults to `searchMode=any`, so a natural-language question can pull in records that merely share ordinary words. The reliable test is the one above: search the **city name alone**. Zero results means the document isn't there. Contrast that with genuine crowd-out, where the injected records are cities you discussed *earlier in the same session* — see the note under [Try it](#try-it).
+- You granted **`Search Index Data Reader`** to the **agent's** instance identity (step 4 of [Run and deploy](#run-and-deploy-travelbuddy)), at the Search **service** scope, and waited a minute or two for RBAC to propagate.
+- The Search service's **API access control** is **Role-based access control** or **Both** — not API keys only.
+- You didn't delete/recreate or publish the agent since the grant (either one creates a new identity — grant again).
 
-### `403` / `Authorization failed` when provisioning or querying **locally**
+### The deployed agent never calls the knowledge base
 
-Provisioning **creates the index** (needs **`Search Service Contributor`**) and **uploads documents** (needs **`Search Index Data Contributor`**), so your Entra ID needs **both** roles on the Search service; querying alone needs at least **`Search Index Data Reader`**. Assign the missing role (see Prerequisites), confirm you've run `az login`, and retry — RBAC changes can take a minute to propagate.
+Look for a knowledge base `execute_tool` span in **Traces**. If there's none:
 
-If the roles are assigned and propagated but you *still* get `403`, the Search service may be rejecting Entra ID auth entirely: confirm it has **RBAC enabled** (Portal → your Search service → **Settings → Keys** → **API Access control** → "Role-based access control" or "Both"). If it's set to **"API keys" only, every Entra ID request returns `403` regardless of role assignments** — and `DefaultAzureCredential` can't use keys.
+- **The agent runs an older toolbox version.** `azd env get-value TOOLBOX_ENDPOINT` must show `/versions/2/` (or your new version), and you must `azd deploy` after `azd env set` — environment values are baked into the agent version at deploy time.
+- **The new instructions weren't deployed.** Check that `main.py` has the retrieval rules, then `azd deploy` from the repo root.
+- **The model chose not to.** Tool calls are model-driven. Make the question explicit (`...from our destinations knowledge base`) and keep the instruction sentence that names `knowledge_base_retrieve`.
 
-### `Operation returned an invalid status 'Forbidden'` when the **deployed** agent queries the index
+### Locally, the whole toolbox fails — no web search, no flights either
 
-This is the most common Step 5 surprise: everything works locally, then the Playground (or `azd ai agent invoke`) returns `Forbidden`. The cause is **identity**, not code. Locally the agent queries Search as *your* `az login` user (who has the roles from Prerequisites). Deployed, the `AzureAISearchContextProvider` calls Search with `DefaultAzureCredential`, which resolves the agent's **instance identity** — a per-agent service principal that has no Search role by default. Grant that identity **`Search Index Data Reader`** on the Search service — see **step 5 of "Run and deploy TravelBuddy"** above (resolve `instance_identity.principal_id`, then `az role assignment create`). Wait a minute or two for RBAC to propagate, then retry. (In the session logs you'll see a managed-identity token request to `.../msi/token` right before the `Forbidden` — that's the runtime identity that needs the role.) This grant is one-time per agent and survives redeploys. If the grant is in place and propagated but `Forbidden` persists, check that the Search service has **RBAC enabled** (**API Access control** must be "Role-based access control" or "Both", not "API keys" only) — see the local `403` entry above.
+Two known causes:
 
-### `Set AZURE_AI_SEARCH_ENDPOINT in .env before provisioning`
+- **`.env` points at the new toolbox version, or at a toolbox with the agentic-identity connection.** Locally you're signed in as yourself, and the knowledge base's agentic-identity connection rejects a user token. The toolbox then fails its **entire** tool list with error `-32007` (`AgenticIdentityToken auth type ... requires AgentInstanceClientId and AgentBlueprintClientId, or an ApplicationName`). `TOOLBOX_ENDPOINT` in `.env` must stay on the Step 4 version 1 (the new version belongs in `TOOLBOX_ENDPOINT_V2`), or point at the [local toolbox](#run-it-locally-optional) whose connection uses your sign-in. Test the agentic knowledge base on the deployed agent.
+- **The OctoTrip flights server is refusing calls** (for example `403`). One failing MCP server fails the whole tool list too. Swap in the mock as described in [Step 4's troubleshooting](.workshop/docs/steps/04-toolbox.md#octotrip-refuses-calls-and-every-toolbox-tool-fails), then add the knowledge base to the recreated toolbox again with only the `azd ai toolbox connection add` command from [4. Add the knowledge base to your toolbox](#4-add-the-knowledge-base-to-your-toolbox) (the project connection still exists), and put the version it prints in `.env` as `TOOLBOX_ENDPOINT_V2` and copy it to the azd env again (step 1 of [Run and deploy](#run-and-deploy-travelbuddy)).
 
-`travel_indexer/provision_index.py` requires both `AZURE_AI_SEARCH_ENDPOINT` and `AZURE_AI_SEARCH_INDEX_NAME`. Add both to `.env` at the repo root before running the script — the script loads `.env` automatically.
+### `403` or `Forbidden` when running `provision_index.py` or `provision_kb.py`
+
+Your user is missing a role or the service only accepts keys. Check the two roles from [Prerequisites](#prerequisites) on the right Search service, that **API access control** allows RBAC, and that `az login` uses the right tenant. RBAC changes take a minute or two to propagate.
+
+### `RuntimeError: Set AZURE_AI_SEARCH_ENDPOINT in .env ...`
+
+A script can't find a required value. Both scripts read `AZURE_AI_SEARCH_ENDPOINT`, `AZURE_AI_SEARCH_INDEX_NAME`, and `WORKSHOP_RESOURCE_PREFIX` from the repo-root `.env`. Fill them in (literal values, no `${...}`) and rerun.
+
+### `RuntimeError: AZURE_AI_SEARCH_INDEX_NAME is '…', but it must be '…-destinations'`
+
+The index name in `.env` doesn't match your `WORKSHOP_RESOURCE_PREFIX`. The scripts refuse to run so a typo can't delete or overwrite someone else's index on the shared Search service. Set `AZURE_AI_SEARCH_INDEX_NAME` to exactly the name the message prints, then rerun.
 
 ### `Bearer token authentication is not permitted for non-TLS protected (non-https) URLs`
 
-`AZURE_AI_SEARCH_ENDPOINT` is set to an `http://` (or scheme-less) URL. Azure refuses to attach a credential token over plain HTTP. Edit `.env` so the value starts with `https://` and points at the Search host — `https://<your-search>.search.windows.net` — not the Foundry project endpoint. The script loads `.env` with `override=True`, so correcting the value in `.env` and rerunning is enough — it takes precedence over any value you `export`ed earlier in this shell.
+`AZURE_AI_SEARCH_ENDPOINT` doesn't start with `https://`. Fix it in `.env` and rerun.
 
-### The agent answers from general knowledge, not the index
+### The knowledge base or knowledge source is "not found" after rebuilding the index
 
-Check that `context_providers=context_providers` is actually passed to the `Agent`, that you re-ran `travel_indexer/provision_index.py`, and that the appended instruction sentence is present. If retrieval returns nothing relevant, the model is *allowed* to fall back — try a query that clearly matches an indexed city.
+Expected: with `RECREATE = True`, `provision_index.py` deletes your knowledge base and knowledge source before it can delete the index. Run `provision_kb.py` again — same names, so the toolbox connection keeps working without changes.
 
-### `ModuleNotFoundError: agent_framework_azure_ai_search` (when the agent starts)
+### `CannotDeleteIndex` when rerunning `provision_index.py`
 
-That's the **runtime** RAG dependency. Re-run `pip install -r travel_assistant/requirements.txt` — Step 5 adds `agent-framework-azure-ai-search`.
+Search won't delete an index that any knowledge source still points at. The script removes **your** `<your-prefix>-destinations-ks`, so another knowledge source must reference your index — for example one you created in the Azure portal by hand. Delete that knowledge source (Azure portal → your Search service), then rerun.
 
-### `ModuleNotFoundError: azure.search.documents` (when provisioning)
+### `azd ai connection create` fails because the connection already exists
 
-`provision_index.py` uses the same dependencies as the agent. Make sure you've installed `travel_assistant/requirements.txt` (which includes `azure-search-documents`) in the environment you're running the script from.
+You ran it before. Add `--force` to overwrite the existing connection with the values you pass this time, then continue with `azd ai toolbox connection add` if you haven't run it yet.
 
-### Deploy didn't pick up my change
+### The knowledge base call returns `400`
 
-Make sure you ran `azd env set` for `AZURE_AI_SEARCH_ENDPOINT` and `AZURE_AI_SEARCH_INDEX_NAME` (step 1 above), that both have an entry in the `env` map of the `travel-buddy` service in `azure.yaml`, and then run `azd deploy` again from the repo root (where `azure.yaml` lives). (Edits in `travel_indexer/` are out-of-band and never deploy — re-run `provision_index.py` instead.)
+Usually the MCP endpoint's `api-version`. The connection's `--target` must be the `KNOWLEDGE_BASE_MCP_ENDPOINT` value `provision_kb.py` printed, with `api-version=2026-10-01`; other versions (such as `2026-04-01`) are rejected. Fix the line in `.env` so it matches the printed one exactly, then rerun `azd ai connection create` from step 4, adding `--force` to overwrite the connection.
 
-## Where this goes next: Foundry IQ & agentic retrieval
+### Creating the knowledge source fails with a semantic ranker or region error
 
-You just built RAG by hand: one index, one context provider, one query per turn. That pattern scales well for a focused corpus, but production knowledge grounding often needs more — many sources, permission-aware access, and smarter query planning. That's what **Foundry IQ** provides.
+Foundry IQ needs the semantic ranker. Enable it on the Search service (Free plan is enough) and check the service is in a [region that supports agentic retrieval](https://learn.microsoft.com/azure/search/search-region-support). Ask your facilitator if it's the shared service.
 
-**Foundry IQ** is a managed knowledge layer, built on Azure AI Search, that turns enterprise content into a reusable **knowledge base**. Instead of wiring a separate index and retrieval path into every agent, you define a knowledge base once — connecting one or more **knowledge sources** (Azure AI Search indexes, Blob Storage, OneLake, SharePoint, even public web) — and any agent can ground against it.
+### Retrieval returns `402`
 
-Its retrieval engine is **agentic retrieval**: rather than a single query, an optional LLM decomposes a complex question into focused sub-queries, runs them in parallel across sources, semantically reranks the results, and can synthesize them into a unified answer — with document-level security honored via Entra ID and Microsoft Purview when your sources are configured with the appropriate access controls. (Both the decomposition and the synthesis are configurable: see the reasoning-effort and output-mode notes in the walkthrough.) Microsoft reports roughly **36% higher answer quality** than classic single-query RAG on complex questions.
+The Search service used up its monthly **Free** agentic retrieval allowance. The service owner can switch it to the **Standard** plan (Basic tier and above), or wait for the monthly reset — see [enable or disable agentic retrieval](https://learn.microsoft.com/azure/search/agentic-retrieval-how-to-enable-disable).
 
-The bridge from this step is concrete: the *same* `AzureAISearchContextProvider` you added supports `mode="agentic"`. Point it at a Foundry IQ knowledge base and TravelBuddy graduates from one hand-built index to a governed knowledge layer that **can** span many sources as you attach them — without changing the "a context provider retrieves every turn" shape you learned here.
+### Creating the knowledge base fails because the service is at its limit
 
-You don't need Foundry IQ for ten destination records, but it's where this pattern leads once your corpus grows. If you want to try it, expand the optional walkthrough below.
+The shared service already holds its maximum number of knowledge sources or knowledge bases (see the table in [Prerequisites](#prerequisites)). Ask your facilitator to clean up unused ones or move the class to a higher tier.
 
-> 🧪 **Experimental** — the agentic/Foundry IQ path below has **not** been tested against this workshop's deployment. The concepts and links are sound, but the walkthrough is a sketch of the shape of the change, not a validated recipe. Expect to work out region availability, roles, and SDK versions yourself.
+### `ModuleNotFoundError: No module named 'azure.search.documents'` or `ImportError: cannot import name 'KnowledgeBase'`
 
-> **Identity note — which principal reaches Search.** This is worth separating carefully, because the answer depends on *who does the retrieving*, and the doc's two options differ:
->
-> - **In-code provider (both forms below, and Step 5 itself).** `AzureAISearchContextProvider` calls Search with the `credential` you pass it — `DefaultAzureCredential`, which in the container resolves the **agent's own instance identity**. Switching `mode` from `"semantic"` to `"agentic"` does *not* change that: your agent still needs its own Search role. Form A additionally *creates* a knowledge base at startup, which needs more than read access (see the role note below).
-> - **Foundry Agent Service's managed Foundry IQ integration.** If instead you attach a knowledge base through Foundry rather than calling Search from your own code, Foundry performs the retrieval and its setup grants `Search Index Data Reader` to the **project managed identity** ([Connect a Foundry IQ knowledge base — Prerequisites](https://learn.microsoft.com/azure/foundry/agents/how-to/foundry-iq-connect#prerequisites)) — a *shared* principal for every agent in the project.
-> - **Per-end-user document trimming** (ACL/RBAC via Entra ID and Purview) is a property of Foundry IQ's security model and requires the caller's identity to flow through — neither snippet below supplies one.
->
-> Net: the in-code path keeps per-agent identity isolation whichever mode you choose; the managed integration trades that for a shared project identity plus a governed, multi-source layer.
+The scripts need `azure-search-documents` 12.1.0 or later, which `travel_assistant/requirements.txt` already lists. Install or upgrade it in the environment you run the scripts from: `uv pip install -U -r travel_assistant/requirements.txt` (or `pip install -U -r travel_assistant/requirements.txt`).
 
-<details>
-<summary><strong>Optional (experimental): switch TravelBuddy to agentic retrieval (Foundry IQ)</strong></summary>
+### The agent says the knowledge base has no entry for a city that is in `destinations.json`
 
-This path is **not required** for the workshop and is **not tested against this workshop's deployment** — it consumes more tokens (an LLM plans the queries at `low`/`medium` effort) and needs at least one extra resource. It's here so you can see the shape of the change.
-
-#### What you need in addition to Step 5
-
-- **A Search service in a region that supports agentic retrieval**, plus the **`Search Service Contributor`** role to create the knowledge source and knowledge base. If the knowledge base calls an Azure OpenAI model, the Search service's **managed identity** also needs **`Cognitive Services User`** on that model resource.
-- **An Azure OpenAI model deployment** for the knowledge base's query-planning LLM (a chat model such as `gpt-4o`). The Foundry project you already deployed has one; what you need here is its **Azure OpenAI resource URL** — `https://<your-resource>.openai.azure.com` — which is **different** from your Foundry *project* endpoint.
-- **An index with a semantic configuration.** Agentic retrieval requires the underlying index to define at least one [semantic configuration](https://learn.microsoft.com/azure/search/semantic-how-to-configure). The keyword-only Step 5 index doesn't have one, so before either form below you'd add a `SemanticConfiguration` over the `content` field in `build_index()` and re-run the provisioning script.
-- **A knowledge base.** Two options:
-  - **Let the provider create one for you** from the `${WORKSHOP_RESOURCE_PREFIX}-destinations` index (once it has the semantic configuration above) — the least additional setup.
-  - **Bring your own** knowledge base created ahead of time (see *Create the knowledge base yourself* below), then reference it by name.
-
-#### 1. Add environment variables
-
-```bash
-# the Azure OpenAI resource behind your model deployment (NOT the Foundry project endpoint)
-export AZURE_OPENAI_RESOURCE_URL="https://<your-resource>.openai.azure.com"
-# only if you created a knowledge base yourself (Form B):
-export AZURE_AI_SEARCH_KNOWLEDGE_BASE_NAME="travelbuddy-kb"
-```
-
-#### 2. Change the provider in `main.py`
-
-Replace the `mode="semantic"` provider you built in Step 5 — this is a **swap, not an addition**. Build `context_providers` with exactly **one** of the two forms below; appending an agentic provider next to the semantic one would run both searches and inject two sets of records every turn.
-
-```python
-# travel_assistant/main.py — agentic variant of the context provider
-
-# Form A — auto-create the knowledge base from the existing index (simplest)
-context_providers = [
-    AzureAISearchContextProvider(
-        source_id="travelbuddy_destinations",
-        endpoint=search_endpoint,
-        index_name=search_index_name,                 # reuse the Step 5 index
-        credential=credential,
-        mode="agentic",                                # was "semantic"
-        azure_openai_resource_url=os.environ["AZURE_OPENAI_RESOURCE_URL"],
-        model="gpt-4o",                                # your chat deployment name
-        retrieval_reasoning_effort="minimal",          # "low"/"medium" need the preview SDK build
-    )
-]
-
-# Form B — point at a knowledge base you created yourself (no OpenAI URL needed:
-# the KB already carries its own query-planning model)
-context_providers = [
-    AzureAISearchContextProvider(
-        source_id="travelbuddy_destinations",
-        endpoint=search_endpoint,
-        credential=credential,
-        mode="agentic",
-        knowledge_base_name=os.environ["AZURE_AI_SEARCH_KNOWLEDGE_BASE_NAME"],
-        retrieval_reasoning_effort="minimal",
-    )
-]
-```
-
-Note that `top_k` is deliberately absent: in the current provider it is read only by the semantic path, so passing it here would be a no-op. How many results come back is a property of the knowledge base.
-
-Everything else — the `Agent(...)` call, `context_providers=context_providers`, your tools and instructions — stays identical. That's the point: **only the provider config changes**; the "a context provider retrieves every turn" shape is the same.
-
-> **Deploying this is more than a code edit.** Three things bite beyond local runs:
->
-> - **Variables.** Add to the `env` map in `azure.yaml` (and `azd env set`) only what your chosen form reads — `AZURE_OPENAI_RESOURCE_URL` for Form A, `AZURE_AI_SEARCH_KNOWLEDGE_BASE_NAME` for Form B — exactly as you did for the Search endpoint in this step.
-> - **Roles.** Form A *creates* a knowledge base on the first agentic retrieval, so the agent's instance identity needs create rights on the Search service (`Search Service Contributor`), not just the `Search Index Data Reader` this step granted. Prefer **Form B** when deploying: create the knowledge base out-of-band and leave the running agent with read-only access.
-> - **SDK build.** `low`/`medium` effort needs the preview Search SDK in the hosted runtime. `travel_assistant/requirements.txt` already lists `azure-search-documents` unpinned, and pip won't pick a prerelease on its own — replace that line with an explicit prerelease constraint (for example `azure-search-documents>=12.1.0b1`). A local `pip install --pre` does not change what the source deployment installs with `remote_build`.
-
-> **Preview features.** `retrieval_reasoning_effort` of `"low"` / `"medium"` and answer synthesis (`knowledge_base_output_mode="answer_synthesis"`) require the *preview* build of the Search SDK: `pip install --pre azure-search-documents`. The provider auto-detects the installed build and picks the right API version; on the stable build it uses extractive output with `minimal` effort.
->
-> **That matters for query planning.** The LLM decomposition described above happens at `low` and `medium` effort only — at `minimal` the step is **skipped** and the query goes straight to the knowledge sources ([Agentic retrieval overview](https://learn.microsoft.com/azure/search/agentic-retrieval-overview)). So the two snippets above, which pass `minimal` to stay on the stable SDK, give you managed knowledge-base retrieval but *not* sub-query decomposition. Move to `low` (preview SDK) if breaking up multi-destination questions is what you're after. Note also that Form A builds a knowledge base over your **single** destinations index — the multi-source story starts when you attach further knowledge sources to it.
-
-#### Create the knowledge base yourself (Form B only)
-
-If you'd rather not let the provider auto-create one, define a **knowledge source** over your index, then a **knowledge base** that binds it to a query-planning model. Minimal REST bodies (preview API):
-
-```jsonc
-// 1) knowledge source over the existing index
-// PUT {search-endpoint}/knowledgeSources/travelbuddy-ks?api-version=2026-05-01-preview
-{
-  "name": "travelbuddy-ks",
-  "kind": "searchIndex",
-  "searchIndexParameters": { "searchIndexName": "<your WORKSHOP_RESOURCE_PREFIX>-destinations" }
-}
-```
-
-```jsonc
-// 2) knowledge base binding the source to a query-planning model
-// PUT {search-endpoint}/knowledgeBases/travelbuddy-kb?api-version=2026-05-01-preview
-{
-  "name": "travelbuddy-kb",
-  "knowledgeSources": [ { "name": "travelbuddy-ks" } ],
-  "models": [
-    {
-      "kind": "azureOpenAI",
-      "azureOpenAIParameters": {
-        "resourceUri": "https://<your-resource>.openai.azure.com",
-        "deploymentId": "gpt-4o",
-        "modelName": "gpt-4o"
-      }
-    }
-  ],
-  "retrievalReasoningEffort": { "kind": "low" }
-}
-```
-
-> `deploymentId` is your Azure OpenAI **deployment** name and `modelName` is the **model** behind it — they're often the same, but not always.
-
-You can also create both from the **Azure portal**. See the links under **Learn more** for the full schema, the portal walkthrough, and how document-level security can be enforced (via Entra ID and Purview) when sources carry access-control metadata.
-
-</details>
-
-**Learn more**
-
-- [What is Foundry IQ](https://learn.microsoft.com/azure/foundry/agents/concepts/what-is-foundry-iq)
-- [Foundry IQ FAQ](https://learn.microsoft.com/azure/foundry/agents/concepts/foundry-iq-faq)
-- [Agentic retrieval overview (Azure AI Search)](https://learn.microsoft.com/azure/search/agentic-retrieval-overview)
-- [Create a knowledge base](https://learn.microsoft.com/azure/search/agentic-retrieval-how-to-create-knowledge-base)
-- [Create a search index knowledge source](https://learn.microsoft.com/azure/search/agentic-knowledge-source-how-to-search-index)
-- [Knowledge sources](https://learn.microsoft.com/azure/search/agentic-knowledge-source-overview)
-
-## Retrieval as an MCP tool
-
-> 🧪 **Experimental** — this section has not been tested with a deployed hosted agent. The pattern itself (retrieval as a model-called tool) is well established, but the wiring below is an illustrative sketch rather than a validated recipe: expect to work out server hosting, authentication, and how the agent reaches your endpoint yourself.
-
-The third shape from the [comparison above](#three-ways-to-wire-retrieval) drops the provider entirely and puts search behind an **MCP server**, as a tool the model calls — the same wiring you used for OctoTrip flights in [Step 3](.workshop/docs/steps/03-mcp.md). Like Foundry IQ above, this is **optional** and not part of the workshop path; TravelBuddy ships with the context provider.
-
-The appeal is that it inverts who writes the query. A provider searches with a query *you* assemble from conversation history; a tool searches with a query the **model** writes, in the moment, for the question in front of it. That defuses both problems from [Try it](#try-it) *when the model calls it well*: nothing accumulates, because the model passes `"Tokyo"` rather than the transcript, and a multi-destination question can become one call per city instead of one crowded `top_k` window. The model can still skip the call, or lump two cities into one query — you've traded a query you control for a query the model controls.
-
-Two things to weigh before choosing it. **Retrieval stops being automatic** — the provider-vs-tool trade from the top of this doc, now reversed: the model decides whether to call the tool, so your instructions must tell it to consult the index for destination facts, and it can still answer from training data when it doesn't. And **you own a server**: hosting, availability, and its identity.
-
-A practical middle ground, if you do build it: keep the provider for automatic baseline retrieval *and* expose the tool for targeted follow-up lookups. The model then has a way to fetch a city the provider's window missed — the automatic path and the escape hatch together.
-
-<details>
-<summary><strong>Optional (experimental): what wiring retrieval as an MCP tool looks like</strong></summary>
-
-This path is **not required** for the workshop and has **not been tested with a hosted agent** — TravelBuddy keeps its context provider. The snippets below are sketches meant to show the shape of the change, not code you can paste and run; they assume you host and secure the server yourself.
-
-Your server exposes one tool — a thin wrapper over the same index. Treat its argument as untrusted: a caller who can put arbitrary text into `search_text` also controls Search's query operators (`-` for NOT, `|`, `*`, `+`). For a fixed corpus like this one, the simplest safe answer is an allowlist — you already know every valid city:
-
-```python
-# search_mcp/server.py (sketch) — one tool, one focused query
-CITIES = {r["city"].casefold(): r["city"] for r in json.loads(DATA_FILE.read_text("utf-8"))}
-
-@mcp.tool()
-async def search_destinations(city: str) -> list[dict]:
-    """Search the TravelBuddy destinations index for one known city."""
-    known = CITIES.get(city.strip().casefold())
-    if known is None:                                  # never forward caller text to Search
-        raise ValueError(f"unknown city; expected one of: {', '.join(sorted(CITIES.values()))}")
-    results = await search_client.search(search_text=known, top=3)   # top-k fixed server-side
-    return [{"source": doc["id"], "content": doc["content"]} async for doc in results]
-```
-
-For an open-ended corpus you can't enumerate, validate the shape of the input and then **escape** Search's special characters rather than trusting a character class to catch them all.
-
-The agent side loses the `context_providers` argument and gains a tool, using the Step 3 idiom:
-
-```python
-tools = [
-    get_weather,
-    get_local_time,
-    convert_currency,
-    toolbox,
-    client.get_mcp_tool(
-        name=os.environ["SEARCH_MCP_LABEL"],
-        url=os.environ["SEARCH_MCP_URL"],
-        approval_mode="never_require",
-    ),
-]
-```
-
-The two variables go into the `env` map in `azure.yaml` (and `azd env set`) exactly as `MCP_SERVER_LABEL` / `MCP_SERVER_URL` did in Step 3.
-
-Keep it keyless, on **both** sides of the server. Outbound, it authenticates to Search with its **own** managed identity holding `Search Index Data Reader` — it never accepts Search credentials from the caller and never embeds a key. Inbound, it must still authenticate its callers: an MCP endpoint that queries a privileged index must require an Entra ID token and authorize it, or you have published anonymous read access to your data. A server that authenticates nobody but holds a data-plane role is a confused deputy, not a Zero Trust design.
-
-</details>
-
-**Learn more**
-
-- [Model Context Protocol](https://modelcontextprotocol.io/)
-- [Step 3 — MCP tools](.workshop/docs/steps/03-mcp.md) — the wiring this reuses
+Rule out the index first. In the Azure portal, open your Search service → **Indexes** → `<your-prefix>-destinations`: the **Documents** count should be **10** (or however many records you have). Run the city's name in **Search explorer**. If it's missing, fix `destinations.json` and rerun `provision_index.py`, then `provision_kb.py`. If it's there, check the trace: the query TravelBuddy wrote should name the city.
 
 ## Solution
 
@@ -722,4 +699,4 @@ Keep it keyless, on **both** sides of the server. Outbound, it authenticates to 
 
 ## Upstream sample
 
-> Based on the upstream [`11-azure-search-rag`](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/agent-framework/responses/11-azure-search-rag) sample.
+> Based on the upstream [`17-foundry-iq-toolbox`](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/agent-framework/responses/17-foundry-iq-toolbox) sample.

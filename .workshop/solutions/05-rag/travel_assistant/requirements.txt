@@ -5,6 +5,5 @@ agent-framework-foundry-hosting>=1.0.0a260630
 # ---- Local Debugging in Foundry Toolkit ----
 debugpy
 
-# ---- RAG (Azure AI Search) ----
-agent-framework-azure-ai-search
-azure-search-documents
+# ---- Step 5: Foundry IQ knowledge base scripts (travel_indexer/) ----
+azure-search-documents>=12.1.0

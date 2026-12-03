@@ -1,6 +1,6 @@
 # Step 7 — Multi-agent: a group chat of specialists
 
-> **Goal:** split TravelBuddy into a **Coordinator** (the group chat *manager*) plus **Flights / Hotels / Activities** specialists. Each round the Coordinator picks which specialist speaks next, then synthesizes one final answer — while the Coordinator and its specialists each reuse a slice of the Step 6 tools, toolbox, RAG, and skills.
+> **Goal:** split TravelBuddy into a **Coordinator** (the group chat *manager*) plus **Flights / Hotels / Activities** specialists. Each round the Coordinator picks which specialist speaks next, then synthesizes one final answer — while the Coordinator and its specialists each reuse a slice of the Step 6 tools, toolbox (with its Step 5 knowledge base tool), and skills.
 
 > **Tip — give this step a capable model.** Step 7 is the most demanding step for the model: the manager and three specialists share one conversation, and every round replays the accumulated history plus each specialist's tool-grounded response, so the context grows fast. A small `-mini` deployment (for example `gpt-4o-mini`) often picks the wrong speaker, terminates too early, or loops. If routing misbehaves, point `AZURE_AI_MODEL_DEPLOYMENT_NAME` at a full-size model — for example a `gpt-5.4` deployment rather than `gpt-5.4-mini` — and re-run. It's a deployment-name change only; no code changes.
 
@@ -8,15 +8,15 @@
 
 - The Agent Framework's native multi-agent primitives — `SequentialBuilder`, `ConcurrentBuilder`, `HandoffBuilder`, and `GroupChatBuilder`
 - When a **manager-led group chat** fits: a coordinator LLM chooses the next expert each round and decides when the plan is done
-- How to give each agent a narrow capability slice from the carried stack (tools, toolbox, RAG, skills)
+- How to give each agent a narrow capability slice from the carried stack (tools, toolbox and its knowledge base tool, skills)
 - How `workflow.as_agent()` exposes the whole graph as one hosted agent, so deployment is unchanged (no new azd-managed resource, no `azd provision`)
 
 ## What's already in the repo
 
-- Everything from Steps 1–6 in `travel_assistant/` — the three function tools, the Foundry Toolbox, the Step 5 RAG provider, and the Step 6 itinerary skill. Nothing was deleted when you advanced.
+- Everything from Steps 1–6 in `travel_assistant/` — the three function tools, the Foundry Toolbox (which now also carries the Step 5 Foundry IQ knowledge base tool), and the Step 6 itinerary skill. Nothing was deleted when you advanced.
 - `travel_toolbox/toolbox.yaml` — the toolbox definition, still a sibling of `travel_assistant/`.
 - `travel_assistant/agents/{flights,hotels,activities}/specialist.yaml` — one reference card per specialist (its identity, instructions, and capability slice), delivered complete when you advanced. You **read** these; you don't edit them.
-- `travel_assistant/coordinator.py` — the group chat, delivered **almost complete**: the instruction constants, the Step 5 RAG provider, the Step 6 skills provider and trusted script runner, the manager `Coordinator`, the `FlightsSpecialist` worked example, and the `GroupChatBuilder` graph are all wired for you. One `TODO` is left — adding the Hotels and Activities specialists.
+- `travel_assistant/coordinator.py` — the group chat, delivered **almost complete**: the instruction constants (including the Step 5 knowledge base rules), the Step 6 skills provider and trusted script runner, the manager `Coordinator`, the `FlightsSpecialist` worked example, and the `GroupChatBuilder` graph are all wired for you. One `TODO` is left — adding the Hotels and Activities specialists.
 
 In this step you make **delta-only** edits: read the per-specialist `specialist.yaml` cards under `agents/`, fill in the single `TODO` in `coordinator.py` (the two remaining specialists), and point `main.py` at the Coordinator. There are **no** new environment variables and no `env` changes in `azure.yaml` — only a new `description` and a `Multi-Agent` tag.
 
@@ -48,8 +48,8 @@ graph TD
     Activities -- adds its part --> Coordinator
     Coordinator -- terminates + final answer --> User
     Flights -. weather + local time + currency + toolbox flights + fares .-> FT[ ]
-    Hotels -. currency + toolbox web + RAG .-> HT[ ]
-    Activities -. toolbox web + RAG + travel-guide + guardrails skills .-> AT[ ]
+    Hotels -. currency + toolbox web + knowledge base .-> HT[ ]
+    Activities -. toolbox web + knowledge base + travel-guide + guardrails skills .-> AT[ ]
 ```
 
 **One hosted agent, or many? (in-process vs. A2A).** Notice all four agents live in the *same* process and share one `FoundryChatClient`; `workflow.as_agent()` then wraps the whole graph as a **single** hosted agent — so deployment is unchanged (no new azd-managed resource, no `azd provision`). The manager's speaker selections and the participant runs are in-memory calls: fast, simple, and easy to trace. The alternative is to deploy each specialist as its **own** hosted agent and have the Coordinator reach them remotely over the **A2A (Agent-to-Agent) protocol** (or expose one deployed agent as a function tool of another). Remote agents can be scaled, versioned, owned, and reused independently — even across teams, languages, or vendors — but every round now pays a network hop plus auth and serialization cost, and you operate N deployments instead of one. Rule of thumb: keep chatty, tightly-coupled specialists **in-process** (what we do here); reach for **A2A** only when a specialist genuinely needs to be independently deployed or reused. The two compose — a hosted agent like this one can itself be a node in a larger A2A mesh.
@@ -72,8 +72,8 @@ The per-specialist cards are **already in the repo** — one `specialist.yaml` p
 ```text
 travel_assistant/agents/
 ├── flights/specialist.yaml      # weather + local time + currency + toolbox flights (fares)
-├── hotels/specialist.yaml       # currency + toolbox web + destinations RAG
-└── activities/specialist.yaml   # toolbox web + destinations RAG + travel-guide/guardrails skills
+├── hotels/specialist.yaml       # currency + toolbox web + knowledge base (toolbox)
+└── activities/specialist.yaml   # toolbox web + knowledge base (toolbox) + travel-guide/guardrails skills
 ```
 
 For example, the `capabilities:` block of `hotels/specialist.yaml`:
@@ -87,16 +87,16 @@ capabilities:
     - name: travel-toolbox
       source: foundry-toolbox
   rag:
-    - name: destinations-index
-      source: azure-ai-search
+    - name: destinations-knowledge-base
+      source: foundry-iq-via-toolbox   # a tool inside travel-toolbox, not a context provider
   skills: []
 ```
 
 Reading them, notice the intended boundary of each specialist:
 
-- **Flights** — the three function tools (`get_weather`, `get_local_time`, `convert_currency`) plus the toolbox (its flight search); it always reports concrete fares. No RAG, no skills.
-- **Hotels** — `convert_currency`, the toolbox (its web search for live rates and availability signals), and the destinations index (RAG).
-- **Activities** — the toolbox (web search), the destinations index (RAG), **and** the two skills that shape the final deliverable: the LOCAL `travel-guide` skill (renders the shareable PDF trip guide) and the Foundry `response-guardrails` skill. In this group chat the skills ride on the **Activities specialist**, not the Coordinator/manager (see the callout below).
+- **Flights** — the three function tools (`get_weather`, `get_local_time`, `convert_currency`) plus the toolbox (its flight search); it always reports concrete fares. Its instructions keep it off the knowledge base tool, and it has no skills.
+- **Hotels** — `convert_currency` and the toolbox: its web search for live rates and availability signals, and the Step 5 Foundry IQ knowledge base tool for cited destination facts.
+- **Activities** — the toolbox (web search and the knowledge base tool), **and** the two skills that shape the final deliverable: the LOCAL `travel-guide` skill (renders the shareable PDF trip guide) and the Foundry `response-guardrails` skill. In this group chat the skills ride on the **Activities specialist**, not the Coordinator/manager (see the callout below).
 
 Three small cards make each specialist's intended boundary explicit and easy to review — they're the architecture spec a teammate reads before touching the graph.
 
@@ -104,11 +104,11 @@ Three small cards make each specialist's intended boundary explicit and easy to 
 
 > **Why the skills ride on Activities, not the Coordinator.** A skills provider is a **context provider that registers its skill *tools*** on whichever agent holds it. But the Coordinator here is the group chat **manager**: `GroupChatBuilder` invokes it each round for a *structured* routing decision (which specialist speaks next, or terminate with the final answer). You *could* attach tools or a skills provider to it — the framework doesn't strip them — but a skill it carried wouldn't reliably fire, because the manager's turn produces that routing decision, not the free, tool-driven answer that renders the PDF and runs the guardrail. The skills therefore live on the **Activities specialist** — a normal participant that runs its tools and skills freely. The trade-off: only Activities' output is guarded, not the manager's final synthesis, and the manager has to *route* the deliverable through Activities rather than being *structurally* forced to. That's a real limitation of a manager-plus-specialists chat, and it's exactly what **Step 8** fixes — its workflow adds a dedicated `finalize` node that owns the deliverable and guards the actual final answer.
 
-> **These cards are documentation, not runtime config.** Nothing loads `specialist.yaml` at run time, and it isn't an azd or Foundry agent definition — the one hosted agent is still the `travel-buddy` service in `azure.yaml`. `coordinator.py` builds each specialist directly in Python: the `instructions:` are already string constants there, and the `capabilities:` slices become the `tools=[...]` and `context_providers=[...]` arguments you write in the next section. The cards are the reviewable **contract**; `coordinator.py` is the executable **source of truth**. That means they can drift, so when a specialist behaves unexpectedly, inspect `coordinator.py` first — then realign the card so the two agree.
+> **These cards are documentation, not runtime config.** Nothing loads `specialist.yaml` at run time, and it isn't an azd or Foundry agent definition — the one hosted agent is still the `travel-buddy` service in `azure.yaml`. `coordinator.py` builds each specialist directly in Python: the `instructions:` are already string constants there, and the `capabilities:` slices become the `tools=[...]` and `context_providers=[...]` arguments you write in the next section. The `rag:` entry needs no argument of its own: since Step 5 the knowledge base is a tool inside the toolbox, so it arrives with `toolbox`. The cards are the reviewable **contract**; `coordinator.py` is the executable **source of truth**. That means they can drift, so when a specialist behaves unexpectedly, inspect `coordinator.py` first — then realign the card so the two agree.
 
 ### 2. Complete the specialists in `coordinator.py`
 
-The Coordinator is the group chat **manager** — the single brain that decides which specialist speaks each round and writes the final answer. `coordinator.py` was delivered **almost complete** when you advanced: the instruction constants (already translated from the `agents/*/specialist.yaml` cards), your Step 5 `_build_search_provider`, your Step 6 `run_local_skill_script` + `_build_skills_provider`, the manager `Coordinator`, and the `GroupChatBuilder` graph are all wired. `GroupChatBuilder` — from `agent_framework.orchestrations`, a separate `agent-framework-orchestrations` package already in `requirements.txt` — registers the participants, wires the manager between them, and every round asks the manager (via a structured response) who speaks next or whether to stop.
+The Coordinator is the group chat **manager** — the single brain that decides which specialist speaks each round and writes the final answer. `coordinator.py` was delivered **almost complete** when you advanced: the instruction constants (already translated from the `agents/*/specialist.yaml` cards, including the Step 5 knowledge base rules), your Step 6 `run_local_skill_script` + `_build_skills_provider`, the manager `Coordinator`, and the `GroupChatBuilder` graph are all wired. `GroupChatBuilder` — from `agent_framework.orchestrations`, a separate `agent-framework-orchestrations` package already in `requirements.txt` — registers the participants, wires the manager between them, and every round asks the manager (via a structured response) who speaks next or whether to stop.
 
 **Your job is the single `TODO`: turn the `agents/*/specialist.yaml` cards into the specialists.** `FlightsSpecialist` is already written in the file as the worked example; you add `HotelsSpecialist` and `ActivitiesSpecialist`. That translation *is* the lesson of this step — capability slicing is what makes a multi-agent system more than three copies of the same agent.
 
@@ -120,19 +120,19 @@ Each specialist is a normal `Agent` — the same constructor as Steps 4–6 — 
 | `description:` | `description=` — feeds the manager's routing prompt |
 | `instructions:` | `instructions=<the matching *_INSTRUCTIONS constant>` |
 | `capabilities.tools:` | `tools=[...]` — the function tools from `tools.py` plus `toolbox` |
-| `capabilities.rag:` | `context_providers=[search]` |
-| `capabilities.skills:` | `context_providers=[search, skills]` (Activities only) |
+| `capabilities.rag:` | nothing extra — the knowledge base tool comes with `toolbox`; the instructions say when to use it |
+| `capabilities.skills:` | `context_providers=[skills]` (Activities only) |
 
 `FlightsSpecialist` is already written in the file as the worked example. Add the other two the same way:
 
-- **`hotels`** — `tools=[convert_currency, toolbox]`, `context_providers=[search]`.
-- **`activities`** — `tools=[toolbox]`, `context_providers=[search, skills]`. It owns the deliverable: the `travel-guide` PDF and the `response-guardrails` check (attached to this participant, not the manager, whose turn is only a routing decision — see the callout above).
+- **`hotels`** — `tools=[convert_currency, toolbox]`, no `context_providers`.
+- **`activities`** — `tools=[toolbox]`, `context_providers=[skills]`. It owns the deliverable: the `travel-guide` PDF and the `response-guardrails` check (attached to this participant, not the manager, whose turn is only a routing decision — see the callout above).
 
 Give both `default_options={"store": False}`, exactly like the delivered `flights` — the hosting layer manages history, so no agent should persist its responses server-side.
 
 **How the manager picks a speaker.** `GroupChatBuilder` builds the selection prompt for you: each round it shows the manager the conversation plus the participants' **names and `description`s**, and asks for a structured decision — the next speaker, or *terminate* with a final message. So the `description=` fields you write do the routing work here (keep them crisp), while `COORDINATOR_INSTRUCTIONS` (delivered) sets the manager's *policy*: gather order, when to finish, and how to write the final answer. You don't hand-write any speaker-selection tools.
 
-Read `COORDINATOR_INSTRUCTIONS` before you run — it's the manager's brief, and the one constant with no card behind it: it states the role, one routing rule per specialist, "for a full trip gather flights and hotels first, then choose Activities **last**", "include Activities' guarded guide and its PDF link verbatim", and "you never call tools yourself".
+Read `COORDINATOR_INSTRUCTIONS` before you run — it's the manager's brief, and the one constant with no card behind it: it states the role, one routing rule per specialist, "for a full trip gather flights and hotels first, then choose Activities **last**", "include Activities' guarded guide and its PDF link verbatim", "keep the specialists' (Source: ...) knowledge base citations next to the facts they support", and "you never call tools yourself".
 
 Notice its **"Plan first, ask almost never"** section, and the matching "never stop to ask" boundary in each specialist. Without them a manager-led chat degenerates into an interrogation: asked for a Tokyo trip with no departure date, the model happily terminates with "what are your dates, how many travelers, which cabin class?" and the traveler answers three questions before seeing a plan. Telling every agent to assume a sensible default — and to *label* the assumption so a follow-up can correct it — is what makes the first turn produce an actual itinerary. The split is deliberate: **specialists never ask** — a detail with no default, like the departure city, is reported as missing, not requested — while the **Coordinator may close with exactly one** no-substitute question, and only after delivering the plan it could build. Prompting a multi-agent system is mostly this: deciding what each agent does when information is missing.
 
@@ -145,7 +145,7 @@ The pre-wired builder is what makes this a manager-led chat rather than a fixed 
 
 **Why group chat is a clean fit for a hosted, multi-turn agent.** Each round the manager either selects a speaker or **terminates** — and when it terminates, the workflow simply *completes* (goes idle) and yields the final answer. It never parks waiting for a special reply. So when the traveler asks a **follow-up** in the same conversation, the hosting layer just restores the conversation and runs the manager again against the new message — the chat continues naturally. (This is the key difference from a peer-to-peer handoff, which pauses for human-in-the-loop input after each turn and needs extra care to resume cleanly when hosted.)
 
-Because the toolbox is one bundle (web search + Code Interpreter + OctoTrip flights), Flights, Hotels, and Activities each receive the whole toolbox; the tighter boundary — flight search for Flights, web search for Hotels and Activities — is enforced by each specialist's instructions.
+Because the toolbox is one bundle (web search + Code Interpreter + OctoTrip flights + the Step 5 knowledge base), Flights, Hotels, and Activities each receive the whole toolbox; the tighter boundary — flight search for Flights, web search and the knowledge base for Hotels and Activities — is enforced by each specialist's instructions. Flights is told explicitly not to use the knowledge base tool.
 
 ### 3. Point `main.py` at the Coordinator
 
@@ -191,6 +191,7 @@ Metadata-only: in the `travel-buddy` service of the repo-root `azure.yaml`, upda
         - MCP Tools
         - Toolbox Tools
         - RAG
+        - Foundry IQ
         - Skills
         - Foundry Skills
         - Multi-Agent     # <-- added
@@ -232,6 +233,8 @@ Metadata-only: in the `travel-buddy` service of the repo-root `azure.yaml`, upda
 - `Just the hotel — Reykjavik next weekend, must have a view.` → expect the manager to pick Hotels directly.
 - `I already booked flights to Rome. Build a relaxed food-and-history itinerary with one day trip.` → expect Activities, not Flights.
 - `Can you keep the whole Lisbon weekend under 600 EUR including hotel and activities?` → expect Hotels and Activities, with currency math.
+
+On the **deployed** agent, Hotels and Activities ground destination facts in your Step 5 knowledge base, and the final answer keeps their `(Source: TravelBuddy destinations: ...)` citations. A local run still uses the Step 4 toolbox version in `.env` (see Step 5, [Run and deploy](.workshop/docs/steps/05-rag.md#run-and-deploy-travelbuddy)), so it has no knowledge base tool and won't show those citations.
 
 Then ask a **follow-up** in the same conversation (for example, after the Tokyo plan: `Swap the Shibuya hotel for something near Shinjuku instead.`). Because the manager terminates cleanly each turn, the follow-up just continues the conversation — no error.
 

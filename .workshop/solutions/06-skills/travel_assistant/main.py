@@ -19,7 +19,6 @@ from agent_framework import (
     SkillScript,
     SkillsProvider,
 )
-from agent_framework.azure import AzureAISearchContextProvider
 from agent_framework.foundry import FoundryChatClient
 from agent_framework_foundry_hosting import FoundryToolbox, ResponsesHostServer
 from azure.ai.projects.aio import AIProjectClient
@@ -187,8 +186,8 @@ def main() -> None:
         credential=credential,
     )
 
-    # Carried from Step 4: local function tools + the Foundry Toolbox (web search,
-    # Code Interpreter, OctoTrip flights MCP).
+    # Carried from Steps 4-5: local function tools + the Foundry Toolbox (web search,
+    # Code Interpreter, OctoTrip flights MCP, and the Step 5 Foundry IQ knowledge base).
     toolbox = FoundryToolbox(credential)
     tools = [
         get_weather,
@@ -197,26 +196,10 @@ def main() -> None:
         toolbox,
     ]
 
-    context_providers = []
-
-    # Carried from Step 5: RAG grounding over the destinations index.
-    search_endpoint = os.environ["AZURE_AI_SEARCH_ENDPOINT"]
-    search_index_name = os.environ["AZURE_AI_SEARCH_INDEX_NAME"]
-    context_providers.append(
-        AzureAISearchContextProvider(
-            source_id="travelbuddy_destinations",
-            endpoint=search_endpoint,
-            index_name=search_index_name,
-            credential=credential,
-            mode="semantic",
-            top_k=3,
-        )
-    )
-
     # NEW in Step 6: skills. The LOCAL travel-guide skill ships in skills/; the required
     # Foundry skill is downloaded from the project at startup. One provider
     # serves both (see _build_skills_provider above).
-    context_providers.append(_build_skills_provider())
+    context_providers = [_build_skills_provider()]
 
     agent = Agent(
         client=client,
@@ -232,8 +215,23 @@ def main() -> None:
             "iso_time as today's date), for web search of current "
             "travel advisories and events, and for Code Interpreter to analyze an "
             "uploaded itinerary.csv (budget totals, currency conversion, charts). "
-            "Use the grounded destination context when relevant; if the destinations "
-            "index does not contain enough detail, say what is missing. "
+            # Carried from Step 5: Foundry IQ retrieval rules.
+            "For destination facts (summaries, highlights, and local tips), "
+            "call the knowledge base tool whose name ends in knowledge_base_retrieve. "
+            "Write each query as a standalone request for the current question: "
+            "resolve follow-ups such as 'And Reykjavik?' into 'Reykjavik winter "
+            "highlights', keep constraints that still apply, drop those that no "
+            "longer do, and ask which destination is meant when it is unclear. "
+            "Call the tool again whenever the destination or constraints change; "
+            "never reuse knowledge base results from an earlier turn for a "
+            "different destination. "
+            "Cite the title of every result you use, for example "
+            "(Source: TravelBuddy destinations: Tokyo). "
+            "If the results are empty or off-topic, retry once with a refined query, "
+            "then say the knowledge base does not cover it instead of guessing. "
+            "If the tool fails, say the knowledge base is unavailable, and label any "
+            "web search results as web results, not knowledge base facts. "
+            "Do not use the knowledge base for weather, local time, currency, or flights. "
             "When the traveler wants a downloadable trip guide or a day-by-day plan, "
             "use the travel-guide skill to render a grounded PDF guide before answering. "
             "ALWAYS USE the response-guardrails skill for every response you produce."

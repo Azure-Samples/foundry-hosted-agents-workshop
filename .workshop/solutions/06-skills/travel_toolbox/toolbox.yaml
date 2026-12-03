@@ -4,6 +4,10 @@
 # After creating it, copy the versioned MCP endpoint the command prints and set it
 # as the TOOLBOX_ENDPOINT environment variable (azd env set TOOLBOX_ENDPOINT ...).
 # The agent connects to that endpoint at runtime via FoundryToolbox(credential).
+# Step 5 adds the Foundry IQ knowledge base to the live toolbox with
+#   azd ai toolbox connection add <toolbox-name> <connection-name>
+# which creates a new toolbox version, so the knowledge base is not listed
+# here. If you ever recreate the toolbox from this file, add it again.
 description: TravelBuddy tools — web search, Code Interpreter, and flight search.
 tools:
   - type: web_search

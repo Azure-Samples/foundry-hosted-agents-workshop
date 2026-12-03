@@ -12,6 +12,10 @@ from azure.search.documents.indexes.models import (
     SearchableField,
     SearchFieldDataType,
     SearchIndex,
+    SemanticConfiguration,
+    SemanticField,
+    SemanticPrioritizedFields,
+    SemanticSearch,
     SimpleField,
 )
 from dotenv import load_dotenv
@@ -20,6 +24,7 @@ load_dotenv(override=True)
 
 RECREATE = True
 DATA_FILE = Path(__file__).parent / "data" / "destinations.json"
+SEMANTIC_CONFIG_NAME = "destinations-semantic"
 
 
 def required_env(name: str) -> str:
@@ -27,6 +32,39 @@ def required_env(name: str) -> str:
     if not value:
         raise RuntimeError(f"Set {name} in .env before provisioning the Search index.")
     return value
+
+
+def required_index_name(prefix: str) -> str:
+    # On a shared Search service your prefix is what keeps your index apart from
+    # everyone else's, so refuse any other name before touching Search.
+    index_name = required_env("AZURE_AI_SEARCH_INDEX_NAME")
+    expected = f"{prefix}-destinations"
+    if index_name != expected:
+        raise RuntimeError(
+            f"AZURE_AI_SEARCH_INDEX_NAME is '{index_name}', but it must be '{expected}' "
+            "(your WORKSHOP_RESOURCE_PREFIX followed by '-destinations')."
+        )
+    return index_name
+
+
+async def delete_knowledge_layer(index_client: SearchIndexClient, prefix: str) -> None:
+    # Search refuses to delete an index while a knowledge source points at it,
+    # so remove your knowledge base, then its knowledge source. provision_kb.py
+    # recreates both under the same names, so your toolbox keeps working.
+    knowledge_base_name = f"{prefix}-travel-kb"
+    knowledge_source_name = f"{prefix}-destinations-ks"
+    print(
+        f"Removing knowledge base '{knowledge_base_name}' and knowledge source "
+        f"'{knowledge_source_name}' if present; rerun provision_kb.py afterwards."
+    )
+    for delete, name in (
+        (index_client.delete_knowledge_base, knowledge_base_name),
+        (index_client.delete_knowledge_source, knowledge_source_name),
+    ):
+        try:
+            await delete(name)
+        except ResourceNotFoundError:
+            pass
 
 
 def build_index(name: str) -> SearchIndex:
@@ -53,16 +91,26 @@ def build_index(name: str) -> SearchIndex:
                 filterable=True,
                 retrievable=True,
             ),
-            SimpleField(
+            SearchableField(
                 name="sourceName",
                 type=SearchFieldDataType.String,
                 filterable=True,
-                retrievable=True,
-            ),
-            SimpleField(
-                name="sourceLink", type=SearchFieldDataType.String, retrievable=True
             ),
         ],
+        # Foundry IQ ranks results with the semantic ranker, which needs a
+        # semantic configuration. The title becomes the citation the agent sees.
+        semantic_search=SemanticSearch(
+            default_configuration_name=SEMANTIC_CONFIG_NAME,
+            configurations=[
+                SemanticConfiguration(
+                    name=SEMANTIC_CONFIG_NAME,
+                    prioritized_fields=SemanticPrioritizedFields(
+                        title_field=SemanticField(field_name="sourceName"),
+                        content_fields=[SemanticField(field_name="content")],
+                    ),
+                )
+            ],
+        ),
     )
 
 
@@ -80,7 +128,6 @@ def load_destinations() -> list[dict[str, str]]:
                     f"Summary: {record['summary']} Highlights: {highlights}."
                 ),
                 "sourceName": f"TravelBuddy destinations: {record['city']}",
-                "sourceLink": f"travelbuddy://destinations/{record['id']}",
             }
         )
     return documents
@@ -88,7 +135,8 @@ def load_destinations() -> list[dict[str, str]]:
 
 async def main() -> None:
     endpoint = required_env("AZURE_AI_SEARCH_ENDPOINT")
-    index_name = required_env("AZURE_AI_SEARCH_INDEX_NAME")
+    prefix = required_env("WORKSHOP_RESOURCE_PREFIX")
+    index_name = required_index_name(prefix)
     documents = load_destinations()
 
     async with (
@@ -101,6 +149,7 @@ async def main() -> None:
         try:
             await index_client.get_index(index_name)
             if RECREATE:
+                await delete_knowledge_layer(index_client, prefix)
                 print(f"Deleting existing index '{index_name}'...")
                 await index_client.delete_index(index_name)
                 print(f"Creating index '{index_name}'...")

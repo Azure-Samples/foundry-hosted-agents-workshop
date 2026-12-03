@@ -22,9 +22,17 @@ PROJECT_SCOPES = (
     "https://cognitiveservices.azure.com/.default",
 )
 SEARCH_SCOPES = ("https://search.azure.com/.default",)
-SEARCH_API_VERSION = "2024-07-01"
+# Knowledge bases and knowledge sources need 2026-10-01; indexes accept it too.
+SEARCH_API_VERSION = "2026-10-01"
 PROJECT_API_VERSIONS = ("2025-05-01-preview", "2025-05-01", "2024-05-01-preview")
-VALID_KINDS = ("agents", "search", "memory", "files", "skills", "all")
+# Toolboxes and connections are read through the project's v1 data plane.
+PROJECT_V1_API_VERSION = "v1"
+# Project connections are Azure Resource Manager resources: the project endpoint
+# can read one but not delete it, so the delete goes to ARM.
+ARM_ENDPOINT = "https://management.azure.com"
+ARM_SCOPES = ("https://management.azure.com/.default",)
+CONNECTION_ARM_API_VERSION = "2025-06-01"
+VALID_KINDS = ("agents", "toolbox", "search", "memory", "files", "skills", "all")
 
 
 @dataclass
@@ -47,6 +55,7 @@ class Section:
     title: str
     candidates: list[Candidate] = field(default_factory=list)
     messages: list[str] = field(default_factory=list)
+    lookup_failures: int = 0
 
 
 @dataclass
@@ -407,17 +416,91 @@ def collect_agents(prefix: str) -> Section:
     return section
 
 
-def collect_search(prefix: str) -> Section:
-    section = Section("Azure AI Search index")
-    index_name = os.getenv("AZURE_AI_SEARCH_INDEX_NAME", "").strip() or f"{prefix}-destinations"
-    if not has_prefix(index_name, prefix):
-        section.candidates.append(Candidate(name=index_name, skip_reason="index name has no prefix match"))
+def lookup(rest: RestClient, path: str, display_name: str, section: Section) -> dict[str, Any] | None:
+    """GET one named object. Record not-found skips and count lookup errors as failures."""
+    try:
+        return rest.get(path) or {}
+    except RestError as exc:
+        if exc.status_code == 404:
+            section.candidates.append(Candidate(name=display_name, skip_reason="not found"))
+        else:
+            section.messages.append(f"couldn't check {display_name} — {trim_error(exc)}")
+            section.lookup_failures += 1
+        return None
+
+
+def collect_toolbox(prefix: str) -> Section:
+    """Find the Step 4/5 toolboxes and knowledge base connections in safe delete order.
+
+    Toolboxes go first because their versions reference the connections.
+    """
+    section = Section("Foundry Toolbox (toolboxes, knowledge base connections)")
+    _, credential, _, rest = project_context(section)
+    if rest is None:
         return section
+
+    toolbox_names = (f"{prefix}-travel-toolbox", f"{prefix}-local-toolbox")
+    for toolbox_name in toolbox_names:
+        toolbox_label = f"toolbox {toolbox_name}"
+        toolbox_path = f"/toolboxes/{quote(toolbox_name, safe='')}?api-version={PROJECT_V1_API_VERSION}"
+        if lookup(rest, toolbox_path, toolbox_label, section) is not None:
+            section.candidates.append(
+                Candidate(
+                    name=toolbox_label,
+                    should_delete=True,
+                    delete=lambda r=rest, p=toolbox_path: r.delete(p),
+                )
+            )
+
+    connection_names = (f"{prefix}-travel-kb-mcp", f"{prefix}-travel-kb-mcp-local")
+    for connection_name in connection_names:
+        connection_label = f"connection {connection_name}"
+        connection_path = (
+            f"/connections/{quote(connection_name, safe='')}?api-version={PROJECT_V1_API_VERSION}"
+        )
+        connection = lookup(rest, connection_path, connection_label, section)
+        if connection is None:
+            continue
+        resource_id = str(connection.get("id", ""))
+        if not (
+            resource_id.startswith("/subscriptions/")
+            and resource_id.endswith(f"/connections/{connection_name}")
+        ):
+            section.candidates.append(
+                Candidate(name=connection_label, skip_reason="unexpected connection resource ID")
+            )
+            continue
+        arm = RestClient(ARM_ENDPOINT, credential, ARM_SCOPES)
+        arm_path = f"{resource_id}?api-version={CONNECTION_ARM_API_VERSION}"
+        section.candidates.append(
+            Candidate(name=connection_label, should_delete=True, delete=lambda r=arm, p=arm_path: r.delete(p))
+        )
+    return section
+
+
+def search_targets(prefix: str) -> list[tuple[str, str, str]]:
+    """Return (collection, name, label) for the Step 5 Search objects, in safe delete order.
+
+    A knowledge base references its knowledge source, and the knowledge source
+    references the index, so the service refuses to delete them in any other order.
+    """
+    index_name = os.getenv("AZURE_AI_SEARCH_INDEX_NAME", "").strip() or f"{prefix}-destinations"
+    return [
+        ("knowledgebases", f"{prefix}-travel-kb", "knowledge base"),
+        ("knowledgesources", f"{prefix}-destinations-ks", "knowledge source"),
+        ("indexes", index_name, "index"),
+    ]
+
+
+def collect_search(prefix: str) -> Section:
+    section = Section("Azure AI Search (knowledge base, knowledge source, index)")
+    targets = search_targets(prefix)
 
     endpoint = os.getenv("AZURE_AI_SEARCH_ENDPOINT", "").strip()
     if not endpoint:
         section.messages.append("couldn't check — set AZURE_AI_SEARCH_ENDPOINT")
-        section.candidates.append(Candidate(name=index_name, skip_reason="missing AZURE_AI_SEARCH_ENDPOINT"))
+        for _, name, label in targets:
+            section.candidates.append(Candidate(name=f"{label} {name}", skip_reason="missing AZURE_AI_SEARCH_ENDPOINT"))
         return section
 
     credential, cred_error = get_credential()
@@ -425,17 +508,18 @@ def collect_search(prefix: str) -> Section:
         section.messages.append(f"couldn't check — {cred_error}")
         return section
     rest = RestClient(endpoint, credential, SEARCH_SCOPES)
-    path = f"/indexes/{quote(index_name, safe='')}?api-version={SEARCH_API_VERSION}"
-    try:
-        rest.get(path)
-    except RestError as exc:
-        if exc.status_code == 404:
-            section.candidates.append(Candidate(name=index_name, skip_reason="not found"))
-        else:
-            section.messages.append(f"couldn't check — {trim_error(exc)}")
-        return section
 
-    section.candidates.append(Candidate(name=index_name, should_delete=True, delete=lambda r=rest, p=path: r.delete(p)))
+    for collection, name, label in targets:
+        display_name = f"{label} {name}"
+        if not has_prefix(name, prefix):
+            section.candidates.append(Candidate(name=display_name, skip_reason=f"{label} name has no prefix match"))
+            continue
+        path = f"/{collection}/{quote(name, safe='')}?api-version={SEARCH_API_VERSION}"
+        if lookup(rest, path, display_name, section) is None:
+            continue
+        section.candidates.append(
+            Candidate(name=display_name, should_delete=True, delete=lambda r=rest, p=path: r.delete(p))
+        )
     return section
 
 
@@ -602,7 +686,7 @@ def collect_skills(prefix: str) -> Section:
 def selected_kinds(only: str) -> list[str]:
     only = only.lower().strip()
     if only == "all":
-        return ["agents", "search", "memory", "files", "skills"]
+        return ["agents", "toolbox", "search", "memory", "files", "skills"]
     if only not in VALID_KINDS:
         print(f"Warning: unknown resource kind '{only}' — no-op. Valid kinds: {', '.join(VALID_KINDS)}.")
         return []
@@ -612,6 +696,7 @@ def selected_kinds(only: str) -> list[str]:
 def collect_sections(kinds: Iterable[str], prefix: str) -> list[Section]:
     collectors: dict[str, Callable[[str], Section]] = {
         "agents": collect_agents,
+        "toolbox": collect_toolbox,
         "search": collect_search,
         "memory": collect_memory,
         "files": collect_files,
@@ -629,9 +714,10 @@ def print_section(section: Section, apply: bool) -> Counts:
     for message in section.messages:
         print(f"! {message}")
 
-    counts = Counts()
+    counts = Counts(failed=section.lookup_failures)
     if not section.candidates:
-        print("No resources found.")
+        if not section.lookup_failures:
+            print("No resources found.")
         return counts
 
     pending = 0
@@ -691,12 +777,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--only",
         default="all",
         metavar="KIND",
-        help="resource kind to clean: agents, search, memory, files, skills, or all (default: all)",
+        help="resource kind to clean: agents, toolbox, search, memory, files, skills, or all (default: all)",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
+    # A Windows console or redirected output may use a code page without the
+    # arrows and emoji that print_section uses; replace them instead of crashing.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     load_env()
     args = parse_args(argv or sys.argv[1:])
     prefix = os.getenv("WORKSHOP_RESOURCE_PREFIX", DEFAULT_PREFIX).strip() or DEFAULT_PREFIX
@@ -717,8 +807,11 @@ def main(argv: list[str] | None = None) -> int:
         totals.add(print_section(section, args.apply))
 
     if not args.apply:
-        print(f"\nCleanup: 0 deleted, 0 failed, {totals.skipped} skipped. Dry-run: {delete_count} would be deleted.")
-        return 0
+        print(
+            f"\nCleanup: 0 deleted, {totals.failed} failed, {totals.skipped} skipped. "
+            f"Dry-run: {delete_count} would be deleted."
+        )
+        return 1 if totals.failed else 0
 
     print(f"\nCleanup: {totals.deleted} deleted, {totals.failed} failed, {totals.skipped} skipped.")
     return 1 if totals.failed else 0

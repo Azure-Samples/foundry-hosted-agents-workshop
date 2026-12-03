@@ -13,7 +13,7 @@
 
 ## What's already in the repo
 
-- Everything from Steps 1–7 in `travel_assistant/` — the specialists, tools, toolbox, RAG, and skill.
+- Everything from Steps 1–7 in `travel_assistant/` — the specialists, tools, toolbox (with its Step 5 knowledge base tool), and skill.
 - `travel_assistant/coordinator.py` — the Step 7 group chat. In this step you extract the specialist constructors into reusable factories so the workflow builds the **same** agents.
 - `travel_toolbox/toolbox.yaml` — unchanged.
 
@@ -82,8 +82,9 @@ def create_flights_agent(client, credential=None) -> Agent:
         tools=[get_weather, get_local_time, convert_currency, toolbox], default_options={"store": False},
     )
 
-# create_hotels_agent (currency + toolbox web + RAG) and
-# create_activities_agent (toolbox web + RAG) follow the same pattern.
+# create_hotels_agent (currency + toolbox web + knowledge base) and
+# create_activities_agent (toolbox web + knowledge base) follow the same pattern;
+# the knowledge base tool comes with the toolbox, so neither needs a search provider.
 ```
 
 The point is a **single source of truth**: the workflow builds every specialist from these factories.
@@ -248,6 +249,7 @@ Metadata-only: in the `travel-buddy` service of the repo-root `azure.yaml`, upda
         - MCP Tools
         - Toolbox Tools
         - RAG
+        - Foundry IQ
         - Skills
         - Foundry Skills
         - Multi-Agent

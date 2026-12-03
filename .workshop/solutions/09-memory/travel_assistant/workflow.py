@@ -53,7 +53,8 @@ class ApprovalRequest:
 FINALIZE_INSTRUCTIONS = (
     "You write the final travel itinerary from an approved draft. Merge the flight, "
     "hotel, and activity sections into one concise, actionable plan. Do not invent "
-    "bookings; clearly mark any assumptions.\n"
+    "bookings; clearly mark any assumptions. Keep every (Source: ...) knowledge base "
+    "citation from the draft next to the fact it supports.\n"
     "You are the dedicated finalize node: you own the final deliverable "
     "and its safety:\n"
     "- Always use the travel-guide skill to turn the plan into a downloadable, shareable PDF trip guide.\n"

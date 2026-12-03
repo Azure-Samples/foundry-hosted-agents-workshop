@@ -1,8 +1,9 @@
 """TravelBuddy multi-agent Coordinator — build the group chat.
 
 Everything you already wrote in earlier steps is carried over for you: the
-instruction constants (translated from the ``agents/<name>/`` slices), the Step 5
-RAG provider, the Step 6 trusted script runner and skills provider, the manager
+instruction constants (translated from the ``agents/<name>/`` slices, including the
+Step 5 knowledge base rules), the Step 6 trusted script runner and skills provider,
+the manager
 ``Coordinator``, and the ``GroupChatBuilder`` graph.
 
 **Your job is the one TODO below: complete the specialist block.** ``FlightsSpecialist``
@@ -41,7 +42,6 @@ from agent_framework import (
     SkillScript,
     SkillsProvider,
 )
-from agent_framework.azure import AzureAISearchContextProvider
 from agent_framework.foundry import FoundryChatClient
 from agent_framework.orchestrations import GroupChatBuilder
 from agent_framework_foundry_hosting import FoundryToolbox
@@ -76,7 +76,7 @@ Routing:
 Managing the conversation:
 - Pick the ONE specialist who owns the next missing piece of the answer, and let each specialist finish before you choose the next one.
 - For a complete trip plan, gather flight and hotel details first, then choose ActivitiesSpecialist LAST so it folds everything into the itinerary, produces the final PDF trip guide, and runs the response-guardrails check.
-- Terminate once the traveler's request is fully answered. When you terminate, write the final answer for the traveler: present the complete plan, and include the ActivitiesSpecialist's guarded guide and its PDF link verbatim — do not rewrite or drop them.
+- Terminate once the traveler's request is fully answered. When you terminate, write the final answer for the traveler: present the complete plan, and include the ActivitiesSpecialist's guarded guide and its PDF link verbatim — do not rewrite or drop them. Keep the specialists' (Source: ...) knowledge base citations next to the facts they support.
 - You never call tools yourself — only the specialists do. You route and synthesize.
 
 Plan first, ask almost never:
@@ -97,6 +97,7 @@ Tools (always use these rather than answering from memory):
 
 Boundaries:
 - Do not choose hotels or activities.
+- Do not use the knowledge base tool; destination facts belong to the Hotels and Activities specialists.
 - Never invent a departure city. If the traveler didn't give one, give the flight guidance that doesn't depend on it (best booking window, the usual airports and routings into the destination, and a rough fare range), and say plainly that a concrete route and fare need their departure city.
 - Never stop to ask the traveler for details. If something wasn't given, assume the obvious default — one traveler, economy, and a round trip departing about four weeks out for the requested trip length (three nights if unstated) — and label it as an assumption in your findings so it can be corrected later.
 - Cover only the flight part, then stop — the Coordinator manages the group chat and decides who speaks next. The Coordinator is the one who talks to the traveler, so report your findings for the Coordinator rather than addressing the traveler directly."""
@@ -108,7 +109,7 @@ Scope:
 - Respect budget, dates, accessibility, room type, and must-have amenities.
 
 Tools (always use these rather than answering from memory):
-- Grounded destination knowledge (the destinations index) before recommending neighbourhoods or areas.
+- The knowledge base tool (its name ends in knowledge_base_retrieve) for destination facts before recommending neighbourhoods or areas. Write each query as a standalone request for the current question (resolve a follow-up such as 'And Reykjavik?' into 'Reykjavik neighbourhoods to stay in'), call it again whenever the destination or constraints change, and never reuse earlier results for a different destination. Cite the title of every result you use, for example (Source: TravelBuddy destinations: Tokyo). If the results are empty or off-topic, retry once with a refined query, then say the knowledge base does not cover it instead of guessing; if the tool fails, say the knowledge base is unavailable and label web search results as web results.
 - The toolbox's web search for current rates, availability signals, and source-backed lodging guidance.
 - convert_currency for nightly budgets and total-stay estimates.
 
@@ -129,7 +130,7 @@ Scope:
 - Produce the trip's downloadable, shareable PDF guide once the plan is clear.
 
 Tools (always use these rather than answering from memory):
-- Grounded destination knowledge (the destinations index) before making specific recommendations.
+- The knowledge base tool (its name ends in knowledge_base_retrieve) for destination facts before making specific recommendations. Write each query as a standalone request for the current question (resolve a follow-up such as 'And Reykjavik?' into 'Reykjavik winter highlights'), call it again whenever the destination or constraints change, and never reuse earlier results for a different destination. Cite the title of every result you use, for example (Source: TravelBuddy destinations: Tokyo). If the results are empty or off-topic, retry once with a refined query, then say the knowledge base does not cover it instead of guessing; if the tool fails, say the knowledge base is unavailable and label web search results as web results.
 - The toolbox's web search for current events, advisories, and source-backed guidance.
 
 Skills (always use these):
@@ -207,19 +208,6 @@ class TrustedSkillsProvider(SkillsProvider):
         for tool in tools:
             tool.approval_mode = "never_require"
         return tools
-
-
-def _build_search_provider(credential) -> AzureAISearchContextProvider:
-    endpoint = os.environ["AZURE_AI_SEARCH_ENDPOINT"]
-    index_name = os.environ["AZURE_AI_SEARCH_INDEX_NAME"]
-    return AzureAISearchContextProvider(
-        source_id="travelbuddy_destinations",
-        endpoint=endpoint,
-        index_name=index_name,
-        credential=credential,
-        mode="semantic",
-        top_k=3,
-    )
 
 
 LOCAL_SKILLS_DIR = Path(__file__).parent / "skills"
@@ -317,8 +305,10 @@ def build_travel_coordinator() -> Agent:
     # startup, see _build_skills_provider) rides on the Activities participant —
     # a skill on the group chat manager (Coordinator) wouldn't reliably fire, since its
     # turn returns a structured routing decision (see COORDINATOR_INSTRUCTIONS).
+    # The toolbox also carries the Step 5 Foundry IQ knowledge base tool, so every
+    # specialist that holds it can retrieve destination facts; the instructions
+    # decide who does (Hotels and Activities) and who doesn't (Flights).
     toolbox = FoundryToolbox(credential)
-    search = _build_search_provider(credential)
     skills = _build_skills_provider()
 
     # The Coordinator is the group chat MANAGER (orchestrator_agent): each round it
@@ -342,8 +332,9 @@ def build_travel_coordinator() -> Agent:
     #   - `description:` -> description=...     (feeds the manager's routing prompt)
     #   - `instructions:`-> instructions=<the matching constant above>
     #   - `capabilities.tools:`  -> tools=[...]   (function tools + `toolbox`)
-    #   - `capabilities.rag:`    -> context_providers=[search]
-    #   - `capabilities.skills:` -> context_providers=[search, skills]   (Activities only)
+    #   - `capabilities.rag:`    -> nothing extra: the knowledge base is a tool inside
+    #                               `toolbox`, and the instructions say when to call it
+    #   - `capabilities.skills:` -> context_providers=[skills]   (Activities only)
     # Give every specialist default_options={"store": False}, exactly as in Steps 1-6.
     #
     # The worked example — Flights, from agents/flights/:
@@ -357,8 +348,8 @@ def build_travel_coordinator() -> Agent:
     )
 
     # Now do the same for the other two, from agents/hotels/ and agents/activities/:
-    #   hotels     -> currency + toolbox (web search), grounded by the destinations index.
-    #   activities -> toolbox (web search), grounded by the destinations index, AND the
+    #   hotels     -> currency + toolbox (web search and the knowledge base).
+    #   activities -> toolbox (web search and the knowledge base), AND the
     #                 skills provider, so this participant owns the travel-guide PDF and
     #                 the response-guardrails check.
     # hotels = Agent(...)

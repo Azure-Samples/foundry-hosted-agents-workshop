@@ -27,7 +27,7 @@ STEP_TITLES = {
     2: "Function tools",
     3: "MCP integration",
     4: "Foundry Toolbox",
-    5: "RAG (Azure AI Search)",
+    5: "RAG (Foundry IQ)",
     6: "Skills",
     7: "Multi-agent",
     8: "Workflow (experimental)",

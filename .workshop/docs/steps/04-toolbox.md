@@ -143,6 +143,8 @@ Copy that endpoint and record it as the **one new** variable this step introduce
 TOOLBOX_ENDPOINT=https://<account>.services.ai.azure.com/api/projects/<project>/toolboxes/<toolbox-name>/versions/<version>/mcp?api-version=v1
 ```
 
+> **Seeing `TOOLBOX_<NAME>_MCP_ENDPOINT` in your azd env?** `azd ai toolbox create` also saves the version 1 endpoint (and the project endpoint) in your azd environment under keys derived from the toolbox name. TravelBuddy doesn't read them, and they stay on version 1 when you add versions later. It reads only `TOOLBOX_ENDPOINT`, which you set yourself so you choose the version.
+
 > Lost the endpoint later? Retrieve it any time — **from the repo root** (the `azd` commands need its environment) — with `azd ai toolbox show "${WORKSHOP_RESOURCE_PREFIX}-travel-toolbox" --output json`, or read it from the **Toolboxes** view in the Foundry portal / VS Code Toolkit. You no longer need `MCP_SERVER_LABEL` / `MCP_SERVER_URL` in `.env` — the flights server now lives inside the toolbox.
 
 Once the toolbox is deployed, you can also see it in the **Foundry Toolkit** for VS Code: expand your project under **My Resources → Tools** and open the **Toolboxes** tab to view your toolbox along with its **Endpoint URL**.
@@ -379,7 +381,38 @@ For the workshop, it's enough if the response names the chart file.
 
 ### The flights tool disappeared
 
-Flight search now lives **inside** the toolbox, not in `main.py`. If flights stop working, confirm `travel_toolbox/toolbox.yaml` still has the `mcp` entry with the OctoTrip `server_url`, and that you created the toolbox from that file. If you edited `toolbox.yaml` after creating the toolbox, re-run `azd ai toolbox create` from the repo root (it publishes a new version) and update `TOOLBOX_ENDPOINT`.
+Flight search now lives **inside** the toolbox, not in `main.py`. If flights stop working, confirm `travel_toolbox/toolbox.yaml` still has the `mcp` entry with the OctoTrip `server_url`, and that you created the toolbox from that file.
+
+Editing `toolbox.yaml` doesn't change a toolbox you already created, and running `azd ai toolbox create` again stops with `toolbox "<name>" already exists`. Tools written inline in `toolbox.yaml` (web search, Code Interpreter, MCP servers) have no update-from-file command, so delete the toolbox and create it again — from the **repo root**:
+
+<!-- terminal -->
+```bash
+# bash / zsh — run from the repo root
+set -a; source .env; set +a
+azd ai toolbox delete "${WORKSHOP_RESOURCE_PREFIX}-travel-toolbox" --force
+azd ai toolbox create "${WORKSHOP_RESOURCE_PREFIX}-travel-toolbox" \
+  --from-file travel_toolbox/toolbox.yaml
+```
+
+<!-- terminal -->
+```powershell
+# PowerShell — run from the repo root, with .env loaded as in Step 2 above
+azd ai toolbox delete "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-toolbox" --force
+azd ai toolbox create "$($env:WORKSHOP_RESOURCE_PREFIX)-travel-toolbox" `
+  --from-file travel_toolbox/toolbox.yaml
+```
+
+The recreated toolbox starts again at version 1. Put the endpoint it prints in `TOOLBOX_ENDPOINT` — in `.env` **and** with `azd env set TOOLBOX_ENDPOINT ...` — then restart `azd ai agent run`, or `azd deploy` for the deployed agent (it can't reach its tools until you redeploy). If you're past Step 5, connections aren't in `toolbox.yaml`, so add the knowledge base back with only the **second** command of Step 5's *Add the knowledge base to your toolbox* (`azd ai toolbox connection add`) — the project connection itself survives the toolbox delete. That creates version 2: put its endpoint in `.env` as `TOOLBOX_ENDPOINT_V2` and copy it into the azd env, as Step 5 explains.
+
+### OctoTrip refuses calls and every toolbox tool fails
+
+If the OctoTrip flights server refuses the toolbox (for example `403`), the toolbox can't list its tools, so the agent loses **all** of them — web search and Code Interpreter too — with an error like `Access denied when connecting to the MCP server ... while enumerating tools`. Swap in the flights mock:
+
+1. Start the mock and give it a public URL as in [Step 3's mock section](.workshop/docs/steps/03-mcp.md#use-the-mock-when-octotrip-is-unavailable). The toolbox calls MCP servers from Foundry's network, so a `localhost` URL won't work.
+2. Set the `server_url` of the `mcp` entry in `travel_toolbox/toolbox.yaml` to that URL with `/mcp` appended.
+3. Recreate the toolbox and update `TOOLBOX_ENDPOINT` as in [The flights tool disappeared](#the-flights-tool-disappeared).
+
+A temporary dev tunnel gets a new URL each time you host it, which means recreating the toolbox each time; the mock's Azure Functions deployment keeps one URL. Switch `server_url` back to `https://mcp.octotrip.app/flights/mcp` once the real server answers again.
 
 ### The local function tools stopped working
 

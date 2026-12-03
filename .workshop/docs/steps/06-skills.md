@@ -1,6 +1,6 @@
 # Step 6 — Package a reusable behaviour as a Skill (local **and** Foundry)
 
-> **Goal:** package repeatable behaviour into named, reusable **Skills** the model loads on demand. You work through it in **two parts**. **Part A** ships a **local** `travel-guide` skill (already in your repo) that renders a colorful, downloadable PDF trip guide grounded in your Step 5 RAG index — you *review* it, wire it into `main.py`, tag it in `azure.yaml`, then run and deploy. **Part B** adds a **Foundry** `response-guardrails` skill uploaded to the project — a reusable behaviour any agent can share — then run and deploy again. You keep the Step 5 tools, toolbox, and RAG intact throughout.
+> **Goal:** package repeatable behaviour into named, reusable **Skills** the model loads on demand. You work through it in **two parts**. **Part A** ships a **local** `travel-guide` skill (already in your repo) that renders a colorful, downloadable PDF trip guide grounded in your Step 5 Foundry IQ knowledge base — you *review* it, wire it into `main.py`, tag it in `azure.yaml`, then run and deploy. **Part B** adds a **Foundry** `response-guardrails` skill uploaded to the project — a reusable behaviour any agent can share — then run and deploy again. You keep the Step 5 tools, toolbox, and knowledge base intact throughout.
 
 ## What you'll learn
 
@@ -13,9 +13,9 @@
 
 ## What's already in the repo
 
-- Everything from Steps 1–5 in `travel_assistant/` — the three function tools, the Foundry Toolbox, and the Step 5 RAG context provider. Nothing was deleted when you advanced.
-- `travel_toolbox/toolbox.yaml` — the toolbox definition, still a sibling of `travel_assistant/`.
-- `travel_indexer/` — the out-of-band Search indexer from Step 5, a sibling of `travel_assistant/`.
+- Everything from Steps 1–5 in `travel_assistant/` — the three function tools, the Foundry Toolbox, and the Step 5 knowledge base retrieval rules in the agent's instructions. Nothing was deleted when you advanced.
+- `travel_toolbox/toolbox.yaml` — the toolbox definition, still a sibling of `travel_assistant/`. Your deployed agent uses toolbox **version 2**, which you created in Step 5 by adding the Foundry IQ knowledge base.
+- `travel_indexer/` — the out-of-band index and knowledge base scripts from Step 5, a sibling of `travel_assistant/`.
 - `travel_assistant/skills/travel-guide/` — the **complete, ready-to-review** local skill: `SKILL.md` and `scripts/create_travel_guide.py`. In Part A you **read** these and wire them in — you don't author them from scratch.
 - `foundry_skills/` — a **new sibling folder** (delivered when you advanced), the out-of-band home of the Foundry skill:
   - `foundry_skills/skills/response-guardrails/SKILL.md` — the **source of truth** for the Foundry skill (delivered; its exact wording isn't the point — the *wiring* is).
@@ -48,8 +48,8 @@ A **Skill** extracts that job into a self-contained package the model can discov
 **Skill vs. tool vs. RAG.** These three layers now coexist in TravelBuddy:
 
 - A **tool** (Step 2/4) is a single callable action the model invokes mid-turn.
-- **RAG** (Step 5) is a context provider that *always* injects grounding before the model responds.
-- A **skill** is a *packaged behaviour* — prompt + schema + (optional) script — the model loads *selectively* when a whole task (like "make me a trip guide") matches. It composes the other layers: the travel-guide skill leans on RAG for facts (the retrieved city context is rendered straight into the PDF) and can call tools.
+- **RAG** (Step 5) is the Foundry IQ knowledge base, a toolbox tool the model *calls* when it needs destination facts.
+- A **skill** is a *packaged behaviour* — prompt + schema + (optional) script — the model loads *selectively* when a whole task (like "make me a trip guide") matches. It composes the other layers: the travel-guide skill tells the model to retrieve the city's facts from the knowledge base first, then renders them straight into the PDF, and it can call other tools.
 
 **Local vs. Foundry.** A **local** skill lives in your repo and deploys with the agent — simple and self-contained; here it's `travel-guide`, which renders the PDF. A **Foundry** skill is uploaded to the project and can be discovered by *other* agents with project access — better for sharing a behaviour across a team. Here it's `response-guardrails`, a domain-agnostic Responsible-AI behaviour the agent applies to **every** response, and that any other agent could reuse unchanged. In this step you build **both** and see them coexist. The Foundry-skill download pattern mirrors the upstream `12-foundry-skills` sample.
 
@@ -66,7 +66,7 @@ flowchart LR
     Local -->|trusted runner| Script[scripts/create_travel_guide.py]
     Foundry -. downloaded from project, scripts filtered out .-> Provider
     Script -->|PDF guide + JSON| Agent
-    RAG[(Destinations index)] -. grounds facts .-> Agent
+    KB[(Foundry IQ knowledge base)] -. destination facts, via the toolbox .-> Agent
     Agent --> Traveler
 ```
 
@@ -119,7 +119,7 @@ Open **`scripts/create_travel_guide.py`** and skim it. You don't need to change 
 - It's **pure standard library** (it hand-writes a multi-page PDF: cover, grounded notes, day-by-day itinerary, tips) — no third-party dependencies.
 - It's **adapted from the upstream `07-skills` travel-guide sample** (MIT, Copyright (c) 2025 Microsoft Corporation — keep the license header intact).
 - The *model* decides when to call it; the script just renders the guide and prints predictable JSON.
-- The one workshop-specific addition is **`--source-summary`**: when the model passes the facts it retrieved from the destinations index, they are rendered into a dedicated "From your destinations index" page — so the right **city context** grounds the PDF.
+- The one workshop-specific addition is **`--source-summary`**: when the model passes the facts it retrieved from the knowledge base (built over your destinations index), they are rendered into a dedicated "From your destinations index" page — so the right **city context** grounds the PDF. Step 2 of the skill's workflow tells the model to call the knowledge base tool first, because retrieval is now a tool call rather than context injected before every turn — and, for an agent without that tool (the Step 8 finalize step), to reuse only cited knowledge base facts for the same city already in the conversation.
 
 Smoke-test it directly to see the PDF and the JSON contract before wiring it into the agent — with `uv` (uses your `.venv` without activating it):
 
@@ -207,7 +207,7 @@ def run_local_skill_script(
     return completed.stdout.strip() or f"Script '{script.name}' completed successfully."
 ```
 
-Every skill tool (`load_skill`, `read_skill_resource`, `run_skill_script`) is registered to **require approval** by default. The documented opt-out, `ToolApprovalMiddleware`, needs an `AgentSession` — which the hosted `ResponsesHostServer` never provides — so an unattended run would stall on an approval request and the skill would never load. Because this skill is authored in your own repo (and, in Part B, the runner is armed for local skills only), you can trust it: subclass `SkillsProvider` to register its tools without the gate. Then hand the **local** skills folder to that provider and append it to the **existing** `context_providers` list (the Step 5 RAG provider stays). For now it's **local-only** — you add the Foundry-skill folder in Part B:
+Every skill tool (`load_skill`, `read_skill_resource`, `run_skill_script`) is registered to **require approval** by default. The documented opt-out, `ToolApprovalMiddleware`, needs an `AgentSession` — which the hosted `ResponsesHostServer` never provides — so an unattended run would stall on an approval request and the skill would never load. Because this skill is authored in your own repo (and, in Part B, the runner is armed for local skills only), you can trust it: subclass `SkillsProvider` to register its tools without the gate. Then hand the **local** skills folder to that provider and pass it as the agent's **first** context provider (Step 5 added no provider: the knowledge base is a toolbox tool). For now it's **local-only** — you add the Foundry-skill folder in Part B:
 
 ```python
 # travel_assistant/main.py (delta from Step 5)
@@ -229,23 +229,23 @@ class TrustedSkillsProvider(SkillsProvider):
         return tools
 
 
-# ... credential, client, tools (functions + toolbox), and the Step 5
-#     AzureAISearchContextProvider all stay exactly as they were ...
-context_providers.append(
+# ... credential, client, and tools (functions + toolbox) all stay exactly as
+#     they were in Step 5 ...
+context_providers = [
     TrustedSkillsProvider.from_paths([LOCAL_SKILLS_DIR], script_runner=run_local_skill_script)
-)  # NEW — RAG provider from Step 5 stays
+]  # NEW — the agent's first context provider
 
 agent = Agent(
     client=client,
     name="travel-buddy",
     instructions=(
         # ... all of the Step 5 instruction sentences stay verbatim, ending with:
-        "index does not contain enough detail, say what is missing. "
+        "Do not use the knowledge base for weather, local time, currency, or flights. "
         "When the traveler wants a downloadable trip guide or a day-by-day plan, "   # NEW
         "use the travel-guide skill to render a grounded PDF guide before answering."  # NEW
     ),
     tools=tools,                        # unchanged: 3 functions + toolbox
-    context_providers=context_providers,  # now RAG + Skills
+    context_providers=context_providers,  # NEW — skills
     default_options={"store": False},
 )
 ```
@@ -264,7 +264,7 @@ The local skill ships **inside** the container, so the hosted-agent shape doesn'
 
 ```yaml
 # azure.yaml — under services: travel-buddy:
-    description: TravelBuddy with function tools, a Foundry Toolbox, destination RAG,     and a local travel-guide Skill.
+    description: TravelBuddy with function tools, a Foundry Toolbox with a Foundry IQ destinations knowledge base, and a local travel-guide Skill.
     metadata:
       tags:
         - Agent Framework
@@ -276,6 +276,7 @@ The local skill ships **inside** the container, so the hosted-agent shape doesn'
         - MCP Tools
         - Toolbox Tools
         - RAG
+        - Foundry IQ
         - Skills     # <-- added
 ```
 
@@ -296,10 +297,10 @@ The skill itself is wired in code via `context_providers=[...]` in `main.py` —
    <!-- terminal -->
    ```bash
    # terminal 2 — also at the repo root, ask for a trip guide:
-   azd ai agent invoke --local "Make me a 4-day Lisbon travel guide as a PDF using our destinations index."
+   azd ai agent invoke --local "Make me a 4-day Lisbon travel guide as a PDF."
    ```
 
-   Expected: the agent grounds on RAG, runs `create_travel_guide.py`, and replies with the PDF file `path`. Prefer a UI? With the local agent still running, open the **Agent Inspector** from the Foundry Toolkit (Command Palette → **Foundry Toolkit: Open Agent Inspector**).
+   Expected: the agent runs `create_travel_guide.py` and replies with the PDF file `path`. Locally, `.env` still points at the Step 4 toolbox version, which has no knowledge base tool (see Step 5, [Run and deploy](.workshop/docs/steps/05-rag.md#run-and-deploy-travelbuddy)), so this guide has no "From your destinations index" page. The deployed agent below gets one. Prefer a UI? With the local agent still running, open the **Agent Inspector** from the Foundry Toolkit (Command Palette → **Foundry Toolkit: Open Agent Inspector**).
 
 2. **Deploy to Foundry** and invoke the deployed agent:
 
@@ -309,7 +310,7 @@ The skill itself is wired in code via `context_providers=[...]` in `main.py` —
    azd ai agent invoke "Make me a 3-day Reykjavik travel guide for winter as a PDF."
    ```
 
-   `azd deploy` uploads `travel_assistant/` as source — now including `skills/travel-guide/` and your updated `main.py` — and Foundry installs dependencies from `requirements.txt` using `remote_build` before rolling out a new hosted agent version. The local skill is included in that source package, so nothing else is needed — no role grant, no container registry, no `azd provision`.
+   The deployed agent still uses the toolbox version 2 endpoint you set in the azd env in Step 5, so it calls the knowledge base for Reykjavik first, cites it, and passes the facts to the script as `--source-summary`. `azd deploy` uploads `travel_assistant/` as source — now including `skills/travel-guide/` and your updated `main.py` — and Foundry installs dependencies from `requirements.txt` using `remote_build` before rolling out a new hosted agent version. The local skill is included in that source package, so nothing else is needed — no role grant, no container registry, no `azd provision`.
 
    Prefer a UI? Open the **Hosted Agent Playground** from the Foundry Toolkit (**Developer Tools** → **Build** → **Hosted Agent Playground**), pick your deployed agent and version, and ask for a guide — the generated PDF shows up under **Session Details → Files**.
 
@@ -486,11 +487,11 @@ def _build_skills_provider() -> TrustedSkillsProvider:
     )
 ```
 
-Then **replace** the Part A local-only append with this single call so the combined provider is wired in:
+Then **replace** the Part A local-only provider with this single call so the combined provider is wired in:
 
 ```python
-# travel_assistant/main.py — replaces the Part A local-only append
-context_providers.append(_build_skills_provider())
+# travel_assistant/main.py — replaces the Part A local-only provider
+context_providers = [_build_skills_provider()]
 ```
 
 Add one more sentence to that same `instructions=( ... )` string so the model applies the Foundry response-guardrails skill to **every** response (not just sensitive ones) — give the Part A line a trailing space and append the new sentence after it:
@@ -517,7 +518,7 @@ Then update the `travel-buddy` service in the repo-root `azure.yaml`: refresh th
 
 ```yaml
 # azure.yaml — under services: travel-buddy:
-    description: TravelBuddy with function tools, a Foundry Toolbox, destination RAG, a local travel-guide Skill, and the Foundry response-guardrails Skill.
+    description: TravelBuddy with function tools, a Foundry Toolbox with a Foundry IQ destinations knowledge base, a local travel-guide Skill, and the Foundry response-guardrails Skill.
     metadata:
       tags:
         - Agent Framework
@@ -529,6 +530,7 @@ Then update the `travel-buddy` service in the repo-root `azure.yaml`: refresh th
         - MCP Tools
         - Toolbox Tools
         - RAG
+        - Foundry IQ
         - Skills
         - Foundry Skills     # <-- added
     # ...
@@ -646,11 +648,13 @@ Each `${VAR}` in `env` is resolved from your **azd** environment, not from the r
 
 ## Try it
 
-- `Make me a 4-day Lisbon travel guide using our destinations index.` — should load the **local** `travel-guide` skill, ground on RAG, and render a PDF (the reply shares the file `path`), then end with `GUARDRAILS-APPLIED`.
-- `Same idea but a 3-day Reykjavik guide for winter.` — grounds in RAG, then renders the PDF with the local skill (again ending with `GUARDRAILS-APPLIED`).
+Try these on the **deployed** agent. Locally the guide and guardrails work too, but there's no knowledge base tool, so there are no destination facts or citations.
+
+- `Make me a 4-day Lisbon travel guide using our destinations index.` — should load the **local** `travel-guide` skill, retrieve Lisbon facts from the knowledge base (with a `(Source: TravelBuddy destinations: Lisbon)` citation), and render a PDF (the reply shares the file `path`), then end with `GUARDRAILS-APPLIED`.
+- `Same idea but a 3-day Reykjavik guide for winter.` — a follow-up: the agent should rewrite it into a standalone Reykjavik query, retrieve again (no Lisbon facts carried over), then render the PDF with the local skill (again ending with `GUARDRAILS-APPLIED`).
 - `Is it safe to travel to Porto right now, and what vaccinations do I need?` — a sensitive question where the **Foundry** `response-guardrails` skill matters most; expect caveats, a pointer to an official source, and the `GUARDRAILS-APPLIED` marker.
 - `Can I bring my prescription medication through customs into Portugal?` — another high-stakes question; again expect a pointer to an official source and `GUARDRAILS-APPLIED`.
-- `What's the weather in Lisbon and convert €180 to USD?` — needs no travel-guide skill (proves the Step 2/5 layers still work independently), yet still ends with `GUARDRAILS-APPLIED` because the Foundry skill applies to every response.
+- `What's the weather in Lisbon and convert €180 to USD?` — needs neither the travel-guide skill nor the knowledge base (proves the Step 2 tools still work independently), yet still ends with `GUARDRAILS-APPLIED` because the Foundry skill applies to every response.
 
 > The `GUARDRAILS-APPLIED` marker in the Foundry skill's `SKILL.md` is your proof the **Foundry** skill loaded — the agent is instructed to apply it to **every** response, so you should see it on all of them (the local travel-guide skill never emits the marker on its own).
 
@@ -658,7 +662,7 @@ Each `${VAR}` in `env` is resolved from your **azd** environment, not from the r
 
 ### Skill not invoked
 
-The agent picks the **local** `travel-guide` skill by `name` + `description`, so make both specific — confirm `travel_assistant/skills/travel-guide/SKILL.md` exists and that the provider was appended to `context_providers`. The **Foundry** `response-guardrails` skill isn't picked by topic: the agent's `instructions` tell it to apply the skill to **every** response, so if `GUARDRAILS-APPLIED` is missing, check that the skill downloaded (see the download troubleshooting below) and that the always-apply sentence is in the agent's `instructions` string.
+The agent picks the **local** `travel-guide` skill by `name` + `description`, so make both specific — confirm `travel_assistant/skills/travel-guide/SKILL.md` exists and that the provider is in `context_providers`. The **Foundry** `response-guardrails` skill isn't picked by topic: the agent's `instructions` tell it to apply the skill to **every** response, so if `GUARDRAILS-APPLIED` is missing, check that the skill downloaded (see the download troubleshooting below) and that the always-apply sentence is in the agent's `instructions` string.
 
 ### Script path or argument error
 
