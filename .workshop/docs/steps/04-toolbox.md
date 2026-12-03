@@ -153,7 +153,7 @@ Once the toolbox is deployed, you can also see it in the **Foundry Toolkit** for
 
 ### 3. Swap the MCP tool for the toolbox in `travel_assistant/main.py`
 
-Your `main.py` is complete from Step 3 — this is a small, surgical delta. The flights capability moves from a **direct** `client.get_mcp_tool(...)` call to the **toolbox**, so you make three edits and keep everything else.
+Your `main.py` is complete from Step 3 — this is a small, targeted change. The flights capability moves from a **direct** `client.get_mcp_tool(...)` call to the **toolbox**, so you make three edits and keep everything else.
 
 First, add `FoundryToolbox` to the hosting import (you already import `ResponsesHostServer` from the same package):
 
