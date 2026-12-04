@@ -695,7 +695,7 @@ Rule out the index first. In the Azure portal, open your Search service → **In
 
 ## Solution
 
-> If you get stuck: [`.workshop/solutions/05-rag/`](.workshop/solutions/05-rag/)
+> If you get stuck: [`.workshop/solutions/05-rag/`](../../solutions/05-rag/)
 
 ## Upstream sample
 
